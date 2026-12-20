@@ -1,0 +1,12 @@
+# Changelog
+
+## 3.0.0 — in development
+
+- Rebuilt the foundation as a Go modular monolith with an embedded Vue/Pajamas frontend.
+- Added PostgreSQL migrations and GitLab OAuth identity/session management.
+- Added structured YAML configuration and native service configuration.
+- Added upstream GitLab Runner 19.7 coordinator verification, job polling and state updates.
+- Added PostgreSQL-encrypted execution records, River-backed recovery and GitHub App workflow dispatch.
+- Added GitHub OIDC authentication, job-scoped worker credentials, upstream Bash generation, isolated Linux container execution and masked live traces.
+- Added administrator-only execution and runner dashboards with light and dark themes.
+- Added canonical GitLab CLA document import, versioned ICLA/CCLA signatures, a signing view, administrator export, and audit events.

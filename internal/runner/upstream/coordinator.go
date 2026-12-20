@@ -1,0 +1,119 @@
+// Package upstream adapts the GitLab Runner v19.7.0 coordinator client.
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"gitlab.com/gitlab-org/gitlab-runner/common"
+	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+	"gitlab.com/gitlab-org/gitlab-runner/network"
+)
+
+const Version = "19.7.0"
+
+type Coordinator struct {
+	client       *network.GitLabClient
+	config       common.RunnerConfig
+	apiToken     string
+	statusClient *http.Client
+}
+
+func New(baseURL, token, systemID, apiToken string) *Coordinator {
+	timeout := 75 * time.Second
+	headerTimeout := 65 * time.Second
+	return &Coordinator{
+		apiToken: apiToken, statusClient: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		client: network.NewGitLabClient(network.WithHttpClientOptions(network.HttpClientOptions{
+			Timeout: &timeout, ResponseHeaderTimeout: &headerTimeout,
+		})),
+		config: common.RunnerConfig{
+			Name: "Foreman", SystemID: systemID,
+			RunnerCredentials: common.RunnerCredentials{
+				URL: baseURL, Token: token,
+			},
+			RunnerSettings: common.RunnerSettings{
+				Executor: "custom", DebugTraceDisabled: true,
+			},
+		},
+	}
+}
+
+// SetVersion identifies the manager and the upstream protocol version.
+func SetVersion() {
+	common.AppVersion.Name = "foreman"
+	common.AppVersion.Version = Version
+	common.AppVersion.Revision = "9436a8e29771"
+}
+
+func (c *Coordinator) Verify(ctx context.Context) (int64, error) {
+	response, err := c.client.VerifyRunner(ctx, c.config, c.config.SystemID)
+	if err != nil || response == nil || response.ID <= 0 {
+		return 0, fmt.Errorf("GitLab runner verification failed")
+	}
+	c.config.ID = response.ID
+	if response.Token != "" && response.Token != c.config.Token {
+		return 0, fmt.Errorf("GitLab returned a different runner authentication token; update runner credentials")
+	}
+	return response.ID, nil
+}
+
+func (c *Coordinator) Request(ctx context.Context) (*spec.Job, error) {
+	job, healthy := c.client.RequestJob(ctx, c.config, nil)
+	if !healthy {
+		return nil, fmt.Errorf("GitLab job request failed")
+	}
+	return job, nil
+}
+
+func (c *Coordinator) Update(job *spec.Job, state common.JobState, reason spec.JobFailureReason, exit int) common.UpdateJobResult {
+	return c.client.UpdateJob(c.config, c.credentials(job), common.UpdateJobInfo{
+		ID: job.ID, State: state, FailureReason: reason, ExitCode: exit,
+	})
+}
+
+func (c *Coordinator) Finish(job *spec.Job, state common.JobState, reason spec.JobFailureReason, exit int, trace common.JobTraceOutput) common.UpdateJobResult {
+	return c.client.UpdateJob(c.config, c.credentials(job), common.UpdateJobInfo{
+		ID: job.ID, State: state, FailureReason: reason, ExitCode: exit, Output: trace,
+	})
+}
+
+func (c *Coordinator) PatchTrace(job *spec.Job, body []byte, offset int) common.PatchTraceResult {
+	return c.client.PatchTrace(c.config, c.credentials(job), body, offset, false)
+}
+
+func (c *Coordinator) credentials(job *spec.Job) *common.JobCredentials {
+	return &common.JobCredentials{
+		ID: job.ID, JobURL: job.JobURL(), Token: job.Token,
+		URL: c.config.URL, JobScopedRunnerToken: job.JobScopedRunnerToken,
+	}
+}
+
+// JobStatus reconciles ambiguous coordinator updates using the GitLab API.
+func (c *Coordinator) JobStatus(ctx context.Context, job *spec.Job) (string, error) {
+	if c.apiToken == "" {
+		return "", fmt.Errorf("GitLab API token is not configured")
+	}
+	endpoint := fmt.Sprintf("%s/api/v4/projects/%d/jobs/%d", c.config.URL, job.JobInfo.ProjectID, job.ID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("invalid GitLab status request")
+	}
+	req.Header.Set("PRIVATE-TOKEN", c.apiToken)
+	resp, err := c.statusClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("GitLab job status unavailable")
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Status string `json:"status"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result) != nil {
+		return "", fmt.Errorf("GitLab job status unavailable")
+	}
+	return result.Status, nil
+}

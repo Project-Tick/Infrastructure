@@ -1,0 +1,221 @@
+package manager
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"gitlab.com/gitlab-org/gitlab-runner/common"
+	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+
+	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/config"
+	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/database"
+	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/execution"
+	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/github"
+	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/runner/upstream"
+)
+
+type Coordinator interface {
+	Verify(context.Context) (int64, error)
+	Request(context.Context) (*spec.Job, error)
+	Update(*spec.Job, common.JobState, spec.JobFailureReason, int) common.UpdateJobResult
+	Finish(*spec.Job, common.JobState, spec.JobFailureReason, int, common.JobTraceOutput) common.UpdateJobResult
+	JobStatus(context.Context, *spec.Job) (string, error)
+}
+
+type Dispatcher interface {
+	Dispatch(context.Context, string, string) (int64, error)
+	FindRun(context.Context, string, time.Time) (int64, error)
+	Run(context.Context, int64) (github.Run, error)
+	Cancel(context.Context, int64) error
+}
+
+type Manager struct {
+	pool        *pgxpool.Pool
+	queries     *database.Queries
+	coordinator Coordinator
+	dispatcher  Dispatcher
+	cipher      *execution.PayloadCipher
+	cfg         config.Config
+	queue       *river.Client[pgx.Tx]
+}
+
+type ExecutionArgs struct {
+	ID string `json:"execution_id"`
+}
+
+func (ExecutionArgs) Kind() string { return "foreman_execution" }
+
+func (ExecutionArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{UniqueOpts: river.UniqueOpts{ByArgs: true}}
+}
+
+func New(pool *pgxpool.Pool, cfg config.Config, coordinator Coordinator, dispatcher Dispatcher) (*Manager, error) {
+	if err := cfg.ValidateRunner(); err != nil {
+		return nil, err
+	}
+	cipher, err := execution.NewPayloadCipher(cfg.Runner.PayloadKey)
+	if err != nil {
+		return nil, err
+	}
+	m := &Manager{pool: pool, queries: database.New(pool), coordinator: coordinator, dispatcher: dispatcher, cipher: cipher, cfg: cfg}
+	workers := river.NewWorkers()
+	river.AddWorker(workers, &executionWorker{manager: m})
+	m.queue, err = river.NewClient(riverpgxv5.New(pool), &river.Config{
+		Workers: workers, Queues: map[string]river.QueueConfig{"default": {MaxWorkers: cfg.Runner.MaxConcurrent}},
+		JobTimeout: 3 * time.Minute,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (m *Manager) Verify(ctx context.Context) error {
+	id, err := m.coordinator.Verify(ctx)
+	if err != nil {
+		return err
+	}
+	return m.queries.UpsertRunnerManager(ctx, database.UpsertRunnerManagerParams{SystemID: m.cfg.Runner.SystemID, GitlabRunnerID: id})
+}
+
+func (m *Manager) Start(ctx context.Context) error {
+	if err := m.Verify(ctx); err != nil {
+		return err
+	}
+	if err := m.queue.Start(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) Stop(ctx context.Context) error { return m.queue.Stop(ctx) }
+
+func (m *Manager) Run(ctx context.Context) {
+	delay := time.Second
+	for ctx.Err() == nil {
+		if err := m.PollOnce(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("GitLab job polling failed")
+			delay = min(delay*2, 30*time.Second)
+		} else {
+			delay = 3 * time.Second
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (m *Manager) PollOnce(ctx context.Context) error {
+	tx, err := m.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	// Serialize requests across processes using the same database. An
+	// execution consumes a concurrency slot as soon as it is persisted.
+	var locked bool
+	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(31003002)").Scan(&locked); err != nil {
+		return err
+	}
+	if !locked {
+		return nil
+	}
+	q := m.queries.WithTx(tx)
+	records, err := q.ListActiveExecutions(ctx, m.cfg.Runner.SystemID)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		if _, err := m.queue.InsertTx(ctx, tx, ExecutionArgs{ID: record.ID}, nil); err != nil {
+			return err
+		}
+	}
+	active := int64(len(records))
+	if active >= int64(m.cfg.Runner.MaxConcurrent) {
+		return tx.Commit(ctx)
+	}
+	job, err := m.coordinator.Request(ctx)
+	if err != nil {
+		return err
+	}
+	if job == nil {
+		return tx.Commit(ctx)
+	}
+	if job.ID <= 0 || job.Token == "" {
+		return fmt.Errorf("invalid GitLab job response")
+	}
+
+	id := execution.NewID()
+	label, reason := m.selectRunner(job)
+	payload, err := m.cipher.Seal(id, job)
+	if err != nil {
+		return err
+	}
+	timeout := time.Duration(job.RunnerInfo.Timeout) * time.Second
+	if timeout <= 0 {
+		timeout = time.Hour
+	}
+	timeout = min(timeout, 6*time.Hour)
+	// Persist a returned job even when shutdown interrupted the long poll.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	record, err := q.CreateExecution(saveCtx, database.CreateExecutionParams{
+		ID: id, GitlabJobID: job.ID, GitlabProjectID: job.JobInfo.ProjectID,
+		GitlabPipelineID: job.JobInfo.PipelineID, RunnerSystemID: m.cfg.Runner.SystemID,
+		JobName: job.JobInfo.Name, RunnerLabel: label, Payload: payload, FailureReason: reason,
+		DeadlineAt: pgtype.Timestamptz{Time: time.Now().Add(timeout), Valid: true},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return tx.Commit(saveCtx)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := m.queue.InsertTx(saveCtx, tx, ExecutionArgs{ID: record.ID}, nil); err != nil {
+		return err
+	}
+	return tx.Commit(saveCtx)
+}
+
+func (m *Manager) selectRunner(job *spec.Job) (string, string) {
+	label := m.cfg.Runner.DefaultLabel
+	for i := len(job.Variables) - 1; i >= 0; i-- {
+		v := job.Variables[i]
+		if v.Key != "FOREMAN_RUNNER" {
+			continue
+		}
+		if v.File {
+			return label, "runner_label_file_variable"
+		}
+		if v.Value != "" {
+			label = v.Value
+		}
+		break
+	}
+	if !slices.Contains(m.cfg.Runner.AllowedProjectIDs, job.JobInfo.ProjectID) {
+		return m.cfg.Runner.DefaultLabel, "project_not_allowed"
+	}
+	if !slices.Contains(m.cfg.Runner.AllowedLabels, label) {
+		return m.cfg.Runner.DefaultLabel, "runner_label_not_allowed"
+	}
+	if _, err := upstream.ValidateJob(job, label, m.cfg.GitLab.BaseURL); err != nil {
+		return label, err.Error()
+	}
+	return label, ""
+}

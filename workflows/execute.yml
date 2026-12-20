@@ -1,0 +1,152 @@
+name: Foreman execution
+run-name: Foreman ${{ inputs.execution_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      execution_id:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+
+jobs:
+  execute:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      EXECUTION_ID: ${{ inputs.execution_id }}
+      FOREMAN_URL: https://builds.projecttick.org
+      OIDC_AUDIENCE: https://builds.projecttick.org
+    steps:
+      - name: Execute GitLab job
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$EXECUTION_ID" =~ ^[A-Za-z0-9_-]{32}$ ]]
+          base="$FOREMAN_URL/api/v1/executions/$EXECUTION_ID"
+          scratch="$(mktemp -d)"
+          container="foreman-$EXECUTION_ID"
+          cleanup() {
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            find "$scratch" -depth -mindepth 1 -delete 2>/dev/null || true
+            rmdir "$scratch" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          mkdir "$scratch/workspace"
+
+          # OIDC and execution credentials exist only in this trusted shell.
+          # They are never exported into the job container.
+          audience="$(jq -rn --arg value "$OIDC_AUDIENCE" '$value|@uri')"
+          for attempt in {1..12}; do
+            oidc="$(curl --fail --silent --show-error \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$audience" | jq -er .value)"
+            if token="$(curl --fail --silent --show-error --max-time 30 \
+              -X POST -H "Authorization: Bearer $oidc" "$base/auth" | jq -er .token)"; then
+              break
+            fi
+            sleep 5
+          done
+          [[ -n "${token:-}" ]]
+          unset oidc ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          auth=(-H "Authorization: Bearer $token")
+          request=(curl --fail --silent --show-error --max-time 90 --retry 5 --retry-all-errors)
+          "${request[@]}" "${auth[@]}" "$base/config" -o "$scratch/config.json"
+          "${request[@]}" "${auth[@]}" "$base/script?stage=script" -o "$scratch/main.sh"
+          "${request[@]}" "${auth[@]}" "$base/script?stage=after_script" -o "$scratch/after.sh"
+
+          # All user-controlled execution happens in the isolated container.
+          # The host only checks out Git objects from the configured GitLab.
+          image="$(jq -er .image "$scratch/config.json")"
+          repo="$(jq -er .repository "$scratch/config.json")"
+          sha="$(jq -er .sha "$scratch/config.json")"
+          strategy="$(jq -er .git_strategy "$scratch/config.json")"
+          depth="$(jq -er .depth "$scratch/config.json")"
+          timeout="$(jq -er .timeout "$scratch/config.json")"
+          job_token="$(jq -er .job_token "$scratch/config.json")"
+          printf '::add-mask::%s\n' "$job_token"
+          [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._/@:-]*$ ]]
+          [[ "$sha" =~ ^([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$ ]]
+          [[ "$depth" =~ ^[0-9]+$ && "$timeout" =~ ^[0-9]+$ ]]
+          if [[ "$strategy" == fetch || "$strategy" == clone ]]; then
+            git -C "$scratch/workspace" init --quiet
+            git -C "$scratch/workspace" remote add origin "$repo"
+            basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 -w0)"
+            printf '::add-mask::%s\n' "$basic"
+            fetch_args=(--no-tags)
+            if (( depth > 0 )); then fetch_args+=(--depth "$depth"); fi
+            mapfile -t refspecs < <(jq -r '.refspecs[]?' "$scratch/config.json")
+            if (( ${#refspecs[@]} == 0 )); then refspecs=("$sha"); fi
+            git -C "$scratch/workspace" -c "http.extraHeader=Authorization: Basic $basic" \
+              -c http.followRedirects=false -c protocol.file.allow=never \
+              fetch --quiet "${fetch_args[@]}" origin "${refspecs[@]}"
+            git -C "$scratch/workspace" checkout --quiet --detach "$sha"
+            unset basic
+          fi
+          unset job_token
+          # The only mounted host files are the workspace and generated
+          # scripts. No Docker socket, OIDC data or execution token is mounted.
+          chmod 0644 "$scratch/main.sh" "$scratch/after.sh"
+          chmod 0777 "$scratch/workspace"
+          cat > "$scratch/entry.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set +e
+          bash /foreman/main.sh
+          result=$?
+          bash /foreman/after.sh
+          exit "$result"
+          SCRIPT
+          chmod 0644 "$scratch/entry.sh"
+          log="$scratch/output"
+          : > "$log"
+          printf 'Running with Foreman 3.0\nUsing GitHub Actions executor\nImage: %s\n' "$image" >> "$log"
+          timeout --kill-after=30 "$timeout" docker run --rm --name "$container" \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,source=$scratch/workspace,target=/workspace" \
+            --mount "type=bind,source=$scratch/main.sh,target=/foreman/main.sh,readonly" \
+            --mount "type=bind,source=$scratch/after.sh,target=/foreman/after.sh,readonly" \
+            --mount "type=bind,source=$scratch/entry.sh,target=/foreman/entry.sh,readonly" \
+            --workdir /workspace --entrypoint /bin/bash -- "$image" /foreman/entry.sh >> "$log" 2>&1 &
+          pid=$!
+
+          # Only the server-masked trace is printed to the GitHub console.
+          # The random stop marker prevents user output from becoming Actions
+          # control commands.
+          marker="$(openssl rand -hex 32)"
+          printf '::stop-commands::%s\n' "$marker"
+          offset=0
+          next_heartbeat=$SECONDS
+          while kill -0 "$pid" 2>/dev/null || (( offset < $(stat -c%s "$log") )); do
+            dd if="$log" of="$scratch/chunk" bs=64K iflag=skip_bytes,count_bytes skip="$offset" count=65536 status=none
+            size="$(stat -c%s "$scratch/chunk")"
+            if (( size > 0 )); then
+              "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" \
+                -H "Content-Type: application/octet-stream" --data-binary @"$scratch/chunk" \
+                "$base/trace" -o "$scratch/masked"
+              cat "$scratch/masked"
+              offset=$((offset + size))
+            else
+              sleep 2
+            fi
+            if (( SECONDS >= next_heartbeat )); then
+              "${request[@]}" "${auth[@]}" -X POST "$base/heartbeat" -o /dev/null
+              next_heartbeat=$((SECONDS + 15))
+            fi
+          done
+          set +e
+          wait "$pid"
+          exit_code=$?
+          set -e
+          "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" \
+            -H 'X-Foreman-Final: true' --data-binary '' "$base/trace" -o "$scratch/masked"
+          cat "$scratch/masked"
+          printf '\n::%s::\n' "$marker"
+          "${request[@]}" "${auth[@]}" -X POST -H 'Content-Type: application/json' \
+            --data "$(jq -nc --argjson code "$exit_code" '{exit_code:$code}')" "$base/finish" -o /dev/null
+          exit "$exit_code"

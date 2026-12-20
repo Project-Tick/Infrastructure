@@ -1,0 +1,43 @@
+http:
+  address: "127.0.0.1:8080"
+  base_url: "http://127.0.0.1:8080"
+database:
+  url: ""
+gitlab:
+  base_url: "https://gitlab.projecttick.org"
+  oauth_client_id: ""
+  oauth_client_secret: ""
+  api_token: ""
+  admin_token: ""
+  admin_user_ids: []
+  runner_token: ""
+  webhook_secret: ""
+  system_webhook_secret: ""
+  legal_repository_url: "https://gitlab.projecttick.org/pt/legal"
+cla:
+  # Configure actual legal-repository paths before running sync-cla.
+  # Example ICLA source from the Foreman 2 repository:
+  # agreements:
+  #   - kind: "icla"
+  #     version: "v3"
+  #     ref: "master"
+  #     path: "Licenses/v3-Suite/PT-CLA-3.0.txt"
+  agreements: []
+runner:
+  enabled: false
+  system_id: ""
+  allowed_project_ids: []
+  allowed_labels: ["ubuntu-slim", "ubuntu-latest", "ubuntu-26.04", "ubuntu-26.04-arm", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-22.04", "ubuntu-22.04-arm"]
+  default_label: "ubuntu-latest"
+  max_concurrent: 3
+  payload_key: ""
+github:
+  app_id: ""
+  installation_id: ""
+  private_key_path: "/etc/foreman/github-app.pem"
+  webhook_secret: ""
+  actions_repository: ""
+  actions_repository_id: ""
+  workflow: "execute.yml"
+  ref: "main"
+  oidc_audience: "https://builds.projecttick.org"

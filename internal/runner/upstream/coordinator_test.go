@@ -1,0 +1,80 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"gitlab.com/gitlab-org/gitlab-runner/common"
+	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+)
+
+func TestCoordinatorProtocol(t *testing.T) {
+	SetVersion()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v4/runners/verify":
+			var request common.VerifyRunnerRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Token != "glrt-test" || request.SystemID != "s_test" {
+				t.Error("invalid verify request")
+			}
+			w.Write([]byte(`{"id":7,"token":"glrt-test"}`))
+		case "/api/v4/jobs/request":
+			var request common.JobRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Token != "glrt-test" || request.SystemID != "s_test" {
+				t.Error("invalid job request")
+			}
+			w.WriteHeader(http.StatusCreated)
+			w.Write([]byte(`{"id":42,"token":"job-token","job_scoped_runner_token":"scoped-token","job_info":{"project_id":9,"name":"build"},"git_info":{"repo_url":"https://gitlab.example.test/project.git","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"runner_info":{"timeout":120},"inputs":[],"steps":[]}`))
+		case "/api/v4/jobs/42":
+			var body common.UpdateJobRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Token != "job-token" || body.State != common.Running {
+				t.Error("invalid job update")
+			}
+			w.WriteHeader(http.StatusOK)
+		case "/api/v4/jobs/42/trace":
+			if r.Header.Get("Content-Range") != "0-2" {
+				t.Error("invalid trace range")
+			}
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := New(server.URL, "glrt-test", "s_test", "")
+	id, err := client.Verify(context.Background())
+	if err != nil || id != 7 {
+		t.Fatalf("verify failed: %v", err)
+	}
+	job, err := client.Request(context.Background())
+	if err != nil || job == nil || job.ID != 42 || job.JobScopedRunnerToken != "scoped-token" {
+		t.Fatalf("job request failed: %v", err)
+	}
+	if result := client.Update(job, common.Running, "", 0); result.State != common.UpdateSucceeded {
+		t.Fatal("update failed")
+	}
+	if result := client.PatchTrace(job, []byte("log"), 0); result.State != common.PatchSucceeded || result.SentOffset != 3 {
+		t.Fatal("trace failed")
+	}
+}
+
+func TestGenerateBashScript(t *testing.T) {
+	job := &spec.Job{ID: 42, Token: "job-token", JobScopedRunnerToken: "manager-only", Steps: spec.Steps{{Name: spec.StepNameScript, Script: []string{"echo hello"}}},
+		Variables: spec.Variables{{Key: "CI_DEBUG_TRACE", Value: "true"}, {Key: "TEST_VARIABLE", Value: "hello"}}}
+	script, err := Script(context.Background(), job, common.StepToBuildStage(job.Steps[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(script, "echo hello") || !strings.Contains(script, "TEST_VARIABLE") {
+		t.Fatal("missing generated commands or variables")
+	}
+	if strings.Contains(script, "manager-only") || strings.Contains(script, "set -o xtrace") {
+		t.Fatal("unsafe generated script")
+	}
+}

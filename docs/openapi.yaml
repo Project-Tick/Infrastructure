@@ -1,0 +1,217 @@
+openapi: 3.1.0
+info:
+  title: Foreman API
+  version: 3.0.0-dev
+paths:
+  /-/health:
+    get:
+      summary: Process liveness
+      responses:
+        "200":
+          description: Process is running
+  /-/readiness:
+    get:
+      summary: Database availability
+      responses:
+        "200":
+          description: Ready
+        "503":
+          description: Database unavailable
+  /api/v1/session:
+    get:
+      summary: Current GitLab session and OAuth availability
+      responses:
+        "200":
+          description: Session state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user, oauth_configured, admin]
+                properties:
+                  oauth_configured:
+                    type: boolean
+                  admin:
+                    type: boolean
+                  user:
+                    oneOf:
+                      - type: "null"
+                      - type: object
+                        required: [gitlab_id, username, display_name]
+                        properties:
+                          gitlab_id:
+                            type: integer
+                            format: int64
+                          username:
+                            type: string
+                          display_name:
+                            type: string
+        "503":
+          description: Session unavailable
+
+  /api/v1/overview:
+    get:
+      summary: Administrator overview counts
+      security: [{session: []}]
+      responses:
+        "200": {description: Project and execution counts}
+        "401": {description: Authentication required}
+        "403": {description: Administrator required}
+  /api/v1/executions:
+    get:
+      summary: Recent execution summaries
+      security: [{session: []}]
+      responses:
+        "200": {description: Up to 100 execution summaries}
+        "403": {description: Administrator required}
+  /api/v1/runners:
+    get:
+      summary: Verified runner managers
+      security: [{session: []}]
+      responses:
+        "200": {description: Runner managers}
+        "403": {description: Administrator required}
+  /api/v1/executions/{id}/auth:
+    parameters: [{$ref: "#/components/parameters/executionID"}]
+    post:
+      summary: Exchange a GitHub OIDC token for an execution token
+      security: [{workerOIDC: []}]
+      responses:
+        "200": {description: Execution token}
+        "401": {description: Invalid OIDC authentication}
+        "409": {description: Execution unavailable or replayed token}
+  /api/v1/executions/{id}/config:
+    parameters: [{$ref: "#/components/parameters/executionID"}]
+    get:
+      summary: Download job configuration
+      security: [{executionToken: []}]
+      responses:
+        "200": {description: Job image, Git source and timeout}
+        "401": {description: Invalid execution token}
+  /api/v1/executions/{id}/script:
+    parameters: [{$ref: "#/components/parameters/executionID"}]
+    get:
+      summary: Download an upstream-generated Bash stage
+      security: [{executionToken: []}]
+      parameters:
+        - name: stage
+          in: query
+          schema: {type: string, enum: [script, after_script]}
+      responses:
+        "200": {description: Bash script}
+        "401": {description: Invalid execution token}
+  /api/v1/executions/{id}/trace:
+    parameters: [{$ref: "#/components/parameters/executionID"}]
+    patch:
+      summary: Submit a raw trace chunk and receive server-masked output
+      security: [{executionToken: []}]
+      parameters:
+        - name: X-Foreman-Offset
+          in: header
+          required: true
+          schema: {type: integer, format: int64, minimum: 0}
+        - name: X-Foreman-Final
+          in: header
+          schema: {type: boolean, default: false}
+      requestBody:
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        "200":
+          description: Masked output and acknowledged raw byte offset
+          headers:
+            X-Foreman-Offset:
+              schema: {type: integer, format: int64}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "409": {description: Offset conflict or cancellation}
+        "503": {description: GitLab unavailable}
+  /api/v1/executions/{id}/heartbeat:
+    parameters: [{$ref: "#/components/parameters/executionID"}]
+    post:
+      summary: Check whether the execution is still active
+      security: [{executionToken: []}]
+      responses:
+        "204": {description: Execution active}
+        "401": {description: Execution ended}
+  /api/v1/executions/{id}/finish:
+    parameters: [{$ref: "#/components/parameters/executionID"}]
+    post:
+      summary: Persist the job result for durable coordinator completion
+      security: [{executionToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [exit_code]
+              properties:
+                exit_code: {type: integer, minimum: 0, maximum: 255}
+      responses:
+        "202": {description: Completion queued}
+        "409": {description: Final trace flush required}
+  /api/v1/cla/agreements:
+    get:
+      summary: Active agreement documents
+      security: [{session: []}]
+      responses:
+        "200": {description: Active versioned documents}
+        "401": {description: Authentication required}
+  /api/v1/cla/signatures:
+    get:
+      summary: Current user's CLA signatures
+      security: [{session: []}]
+      responses:
+        "200": {description: Current and historical signatures}
+    post:
+      summary: Accept an exact active agreement digest
+      security: [{session: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agreement_id, sha256, consent]
+              properties:
+                agreement_id: {type: integer, format: int64}
+                sha256: {type: string, minLength: 64, maxLength: 64}
+                consent: {type: boolean, const: true}
+                organization: {type: string}
+                authority_confirmed: {type: boolean}
+      responses:
+        "201": {description: Signature recorded}
+        "409": {description: Agreement has changed}
+        "422": {description: Invalid acceptance}
+  /api/v1/cla/signatures/export:
+    get:
+      summary: Administrator signature export
+      security: [{session: []}]
+      parameters:
+        - name: after_id
+          in: query
+          schema: {type: integer, format: int64, minimum: 0}
+      responses:
+        "200": {description: Paginated signature export}
+        "403": {description: Administrator required}
+  /api/v1/audit/events:
+    get:
+      summary: Recent audit events
+      security: [{session: []}]
+      responses:
+        "200": {description: Recent audit events}
+        "403": {description: Administrator required}
+components:
+  parameters:
+    executionID:
+      name: id
+      in: path
+      required: true
+      schema: {type: string}
+  securitySchemes:
+    session: {type: apiKey, in: cookie, name: foreman_session}
+    workerOIDC: {type: http, scheme: bearer, bearerFormat: JWT}
+    executionToken: {type: http, scheme: bearer}
