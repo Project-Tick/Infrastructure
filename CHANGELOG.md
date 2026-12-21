@@ -21,4 +21,6 @@
 - Added native systemd binary updates from successful protected-branch pipelines with readiness verification and rollback.
 - Fixed Docker executor cache uploads by transferring ownership of private helper archives to the hosted worker before upload.
 - Fixed Docker jobs using non-root images by preparing writable checkout and temporary directories for the image user.
+- Fixed live trace fragmentation by buffering incomplete lines and UTF-8 characters while preserving secret masking and bounded long-line streaming.
+- Added GitLab-compatible timed log sections for all executors, explicit job outcomes, cache and artifact transfer messages, and recorded system failure and timeout traces before coordinator finalization.
 - Enabled GitLab Secret Detection, Advanced SAST, and SBOM-based dependency and license scanning in Foreman's branch and merge request pipelines.

@@ -5,7 +5,7 @@ install_dir "/opt/foreman"
 build_version "3.0.0"
 build_iteration Integer(ENV.fetch("FOREMAN_PACKAGE_ITERATION", "1"))
 description "GitLab CI/CD integration and automation platform"
-license "LicenseRef-Foreman-3-Pending"
+license "RPL-1.5"
 exclude "**/.git"
 dependency "preparation"
 dependency "foreman"

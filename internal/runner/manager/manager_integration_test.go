@@ -1,3 +1,19 @@
+// Copyright (C) 2026 Project Tick.
+// All Rights Reserved.
+//
+// Unless explicitly acquired and licensed from Licensor under another
+// license, the contents of this file are subject to the Reciprocal Public
+// License ("RPL") Version 1.5, or subsequent versions as allowed by the RPL,
+// and You may not copy or use this file in either source code or executable
+// form, except in compliance with the terms and conditions of the RPL.
+//
+// All software distributed under the RPL is provided strictly on an "AS
+// IS" basis, WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESS OR IMPLIED, AND
+// LICENSOR HEREBY DISCLAIMS ALL SUCH WARRANTIES, INCLUDING WITHOUT
+// LIMITATION, ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+// PURPOSE, QUIET ENJOYMENT, OR NON-INFRINGEMENT. See the RPL for specific
+// language governing rights and limitations under the RPL.
+
 package manager_test
 
 import (
@@ -5,6 +21,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"hash/crc32"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -275,12 +292,17 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 		t.Fatal("trace retry returned different output")
 	}
 	second := call("PATCH", "/trace", auth.Token, []byte("value after"), map[string]string{"X-Foreman-Offset": "14"}, 200)
-	final := call("PATCH", "/trace", auth.Token, nil, map[string]string{"X-Foreman-Offset": "25", "X-Foreman-Final": "true"}, 200)
-	if string(append(append(first, second...), final...)) != "before [MASKED] after" {
+	footer := "\n\x1b[32;1mJob succeeded\x1b[0m\n"
+	finalHeaders := map[string]string{"X-Foreman-Offset": "25", "X-Foreman-Final": "true"}
+	final := call("PATCH", "/trace", auth.Token, []byte(footer), finalHeaders, 200)
+	duplicateFinal := call("PATCH", "/trace", auth.Token, []byte(footer), finalHeaders, 200)
+	wantTrace := "before [MASKED] after" + footer
+	if !bytes.Equal(final, duplicateFinal) || string(append(append(first, second...), final...)) != wantTrace {
 		t.Fatal("incorrect masked output")
 	}
 	call("POST", "/finish", auth.Token, []byte(`{"exit_code":0}`), nil, 202)
 	deadline := time.Now().Add(35 * time.Second)
+	completed := false
 	for time.Now().Before(deadline) {
 		row, err := q.GetExecution(ctx, rec.ID)
 		if err != nil {
@@ -291,13 +313,56 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 				t.Fatal("terminal credentials retained")
 			}
 			coord.mu.Lock()
-			defer coord.mu.Unlock()
-			if coord.final != common.Success || string(coord.trace) != "before [MASKED] after" {
+			matched := coord.final == common.Success && string(coord.trace) == wantTrace
+			coord.mu.Unlock()
+			if !matched {
 				t.Fatal("GitLab completion mismatch")
+			}
+			completed = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !completed {
+		t.Fatal("execution did not finish")
+	}
+
+	// A rejected runner label never launches a workflow, but must still
+	// publish a terminal trace and its checksum to GitLab.
+	coord.mu.Lock()
+	coord.trace = nil
+	coord.final = ""
+	coord.job = &spec.Job{
+		ID: 43, Token: "job-token",
+		JobInfo:   spec.JobInfo{ProjectID: 9, PipelineID: 10, Name: "unsupported runner"},
+		Variables: spec.Variables{{Key: "FOREMAN_RUNNER", Value: "unsupported-runner"}},
+	}
+	coord.mu.Unlock()
+	if err := m.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		rows, err := q.ListExecutionSummaries(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, summary := range rows {
+			if summary.GitlabJobID != 43 || summary.State != "failed" {
+				continue
+			}
+			row, err := q.GetExecution(ctx, summary.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			coord.mu.Lock()
+			defer coord.mu.Unlock()
+			if coord.final != common.Failed || !strings.Contains(string(coord.trace), "Job failed (system failure): runner label not allowed") || !row.TraceFinalized || row.TraceOffset != int64(len(coord.trace)) || row.TraceCrc != int64(crc32.ChecksumIEEE(coord.trace)) {
+				t.Fatal("GitLab system failure trace mismatch")
 			}
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatal("execution did not finish")
+	t.Fatal("rejected execution did not finish")
 }

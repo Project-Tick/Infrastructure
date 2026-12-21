@@ -1,9 +1,27 @@
+// Copyright (C) 2026 Project Tick.
+// All Rights Reserved.
+//
+// Unless explicitly acquired and licensed from Licensor under another
+// license, the contents of this file are subject to the Reciprocal Public
+// License ("RPL") Version 1.5, or subsequent versions as allowed by the RPL,
+// and You may not copy or use this file in either source code or executable
+// form, except in compliance with the terms and conditions of the RPL.
+//
+// All software distributed under the RPL is provided strictly on an "AS
+// IS" basis, WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESS OR IMPLIED, AND
+// LICENSOR HEREBY DISCLAIMS ALL SUCH WARRANTIES, INCLUDING WITHOUT
+// LIMITATION, ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+// PURPOSE, QUIET ENJOYMENT, OR NON-INFRINGEMENT. See the RPL for specific
+// language governing rights and limitations under the RPL.
+
 package execution
 
 import (
 	"bytes"
 	"encoding/base64"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 )
@@ -46,5 +64,43 @@ func TestMaskingAcrossChunks(t *testing.T) {
 	all = append(all, masked...)
 	if string(all) != "log [MASKED] then [MASKED] end" || len(pending) != 0 {
 		t.Fatalf("unexpected masked trace: %q", all)
+	}
+}
+
+func TestTraceLineBuffering(t *testing.T) {
+	values := []string{"secret-value", "secret"}
+	steps := []struct {
+		chunk string
+		want  string
+	}{
+		{"first line\npar", "first line\n"},
+		{"tial sec", ""},
+		{"ret-value\r", ""},
+		{"\nT\xc3", "partial [MASKED]\r\n"},
+		{"\xbcrk\xc3\xa7e\nlast", "Türkçe\n"},
+	}
+	var pending []byte
+	for _, step := range steps {
+		var output []byte
+		output, pending = MaskChunk(pending, []byte(step.chunk), values, false)
+		if string(output) != step.want {
+			t.Fatalf("chunk %q: got %q, want %q", step.chunk, output, step.want)
+		}
+	}
+	output, remaining := MaskChunk(pending, nil, values, true)
+	if string(output) != "last" || len(remaining) != 0 {
+		t.Fatalf("unexpected final output: %q, pending: %q", output, remaining)
+	}
+}
+
+func TestTraceLongLinePreservesUTF8(t *testing.T) {
+	line := strings.Repeat("a", (64<<10)-1) + "€"
+	output, pending := MaskChunk(nil, []byte(line[:64<<10]), nil, false)
+	if len(output) != 0 {
+		t.Fatal("incomplete UTF-8 character was emitted")
+	}
+	output, pending = MaskChunk(pending, []byte(line[64<<10:]), nil, false)
+	if string(output) != line || !utf8.Valid(output) || len(pending) != 0 {
+		t.Fatal("long line was not streamed at a complete character boundary")
 	}
 }

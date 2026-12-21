@@ -42,10 +42,14 @@ jobs:
           base="$FOREMAN_URL/api/v1/executions/$EXECUTION_ID"
           scratch="$(mktemp -d)"
           container="foreman-$EXECUTION_ID"
-          cleanup() {
+          cleanup_job() {
             mapfile -t owned < <(docker ps -aq --filter "label=foreman.execution=$EXECUTION_ID")
             if (( ${#owned[@]} )); then docker rm -f "${owned[@]}" >/dev/null 2>&1 || true; fi
             docker network rm "$container" >/dev/null 2>&1 || true
+            sudo -n rm -rf -- "$scratch/workspace" "$scratch/workspace.tmp" "$scratch/dind-certs" || echo "WARNING: workspace cleanup failed"
+          }
+          cleanup() {
+            cleanup_job
             # Job files can belong to the build image's UID.
             sudo -n rm -rf -- "$scratch" 2>/dev/null || true
           }
@@ -112,6 +116,18 @@ jobs:
             return 1
           }
 
+          section_end() {
+            if [[ -n "${active_section:-}" ]]; then
+              printf '\n\033[0Ksection_end:%s:%s\r\033[0K\n' "$(date +%s)" "$active_section"
+              active_section=""
+            fi
+          }
+          section_start() {
+            section_end
+            active_section="$1"
+            printf '\033[0Ksection_start:%s:%s\r\033[0K\033[36;1m%s\033[0m\n' "$(date +%s)" "$1" "$2"
+          }
+
           run_job() {
             local image repo sha strategy depth timeout job_token job_id
             image="$(jq -er .image "$scratch/config.json")"
@@ -125,11 +141,14 @@ jobs:
             [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._/@:-]*$ ]]
             [[ "$sha" =~ ^([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$ ]]
             [[ "$depth" =~ ^[0-9]+$ && "$timeout" =~ ^[0-9]+$ ]]
+            trap 'section_end; if [[ -n "${main_pull_pid:-}" ]]; then kill "$main_pull_pid" 2>/dev/null || true; fi' EXIT
             echo "Running with Foreman 3.0"
-            echo "Using GitHub Actions executor"
-            printf 'Image: %s\n' "$image"
+            printf '  on GitHub Actions %s %s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            section_start prepare_executor 'Preparing the "docker" executor'
+            printf 'Using Docker executor with image %s ...\n' "$image"
+            section_start get_sources 'Getting source from Git repository'
             if [[ "$strategy" == fetch || "$strategy" == clone ]]; then
-              echo "Getting source from Git repository..."
+              if (( depth > 0 )); then printf 'Fetching changes with git depth set to %s...\n' "$depth"; else echo 'Fetching changes...'; fi
               git -C "$scratch/workspace" init --quiet
               git -C "$scratch/workspace" remote add origin "$repo"
               basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 | tr -d '\n')"
@@ -155,6 +174,7 @@ jobs:
               if (( ${#refs[@]} == 0 )); then refs=("$sha"); fi
               GIT_TERMINAL_PROMPT=0 git -C "$scratch/workspace" "${git_options[@]}" fetch --quiet "${fetch_args[@]}" origin "${refs[@]}"
               if [[ "$(jq -r 'if has("checkout") then .checkout else true end' "$scratch/config.json")" == true ]]; then
+                printf 'Checking out %.8s as detached HEAD...\n' "$sha"
                 lfs_skip=0
                 [[ "$(jq -r '.lfs_skip_smudge // false' "$scratch/config.json")" != true ]] || lfs_skip=1
                 GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$scratch/workspace" "${git_options[@]}" checkout --quiet --detach "$sha"
@@ -170,6 +190,8 @@ jobs:
                 fi
               fi
               unset basic git_options
+            else
+              echo 'Skipping Git repository setup'
             fi
             unset job_token
 
@@ -185,33 +207,44 @@ jobs:
             done < <(jq -c '.credentials[]?' "$scratch/config.json")
 
             mapfile -t main_policies < <(jq -r '.pull_policies[]' "$scratch/config.json")
-            pull_image "$image" "${main_policies[@]}" &
+            : > "$scratch/image-pull.log"
+            pull_image "$image" "${main_policies[@]}" > "$scratch/image-pull.log" 2>&1 &
             main_pull_pid=$!
-            trap 'if [[ -n "${main_pull_pid:-}" ]]; then kill "$main_pull_pid" 2>/dev/null || true; fi' EXIT
 
             # Download cache archives to a private scratch directory, then
             # extract through the official helper. The job never sees the
             # cache or artifact transfer credential.
+            section_end
+            if jq -e 'any(.caches[]?; .pull)' "$scratch/config.json" >/dev/null; then section_start restore_cache 'Restoring cache'; fi
             while IFS= read -r cache; do
               [[ "$(jq -r .pull <<< "$cache")" == true ]] || continue
               idx="$(jq -er .index <<< "$cache")"
               alternatives="$(jq -er .alternates <<< "$cache")"
+              cache_found=false
               for (( alt=0; alt<=alternatives; alt++ )); do
                 if "${cache_fetch[@]}" -H "Authorization: Bearer $helper_token" "$base/cache/$idx/$alt" -o "$scratch/cache/$idx.zip" 2>/dev/null; then
-                  helper_run cache-extractor --file "/cache/$idx.zip" || echo "WARNING: cache extraction failed"
+                  if helper_run cache-extractor --file "/cache/$idx.zip"; then echo 'Successfully extracted cache'; else echo 'WARNING: cache extraction failed'; fi
+                  cache_found=true
                   break
                 fi
               done
+              [[ "$cache_found" == true ]] || echo 'Cache not found'
             done < <(jq -c '.caches[]?' "$scratch/config.json")
 
+            section_end
+            if jq -e '.dependencies | length > 0' "$scratch/config.json" >/dev/null; then section_start download_artifacts 'Downloading artifacts'; fi
             while IFS= read -r dependency; do
               dep_id="$(jq -er .id <<< "$dependency")"
+              printf 'Downloading artifacts for job %s...\n' "$dep_id"
               helper_run artifacts-downloader --url "$base/dependencies" --id "$dep_id" --token "$helper_token"
             done < <(jq -c '.dependencies[]?' "$scratch/config.json")
 
             # The upstream shell also writes file variables and temporary
             # files beside CI_PROJECT_DIR. Both directories must be writable
             # by the image's configured user, including non-root analyzers.
+            section_start prepare_script 'Preparing environment'
+            echo "Pulling Docker image $image ..."
+            tail --pid="$main_pull_pid" --sleep-interval=0.2 -n +1 -f "$scratch/image-pull.log"
             wait "$main_pull_pid"
             main_pull_pid=""
             image_user="$(docker image inspect --format '{{.Config.User}}' "$image")"
@@ -235,6 +268,7 @@ jobs:
             while IFS= read -r service; do
               service_name="$container-s-$service_index"
               service_image="$(jq -er .image <<< "$service")"
+              printf 'Starting service %s ...\n' "$service_image"
               mapfile -t policies < <(jq -r '.pull_policies[]' <<< "$service")
               pull_image "$service_image" "${policies[@]}"
               options=(--detach --pull never --name "$service_name" --network "$container" --mount "type=bind,source=$scratch/workspace,target=/workspace" --label "foreman.execution=$EXECUTION_ID")
@@ -268,9 +302,16 @@ jobs:
           #!/bin/sh
           set +e
           if command -v bash >/dev/null 2>&1; then shell=bash; else shell=sh; fi
+          printf '\033[0Ksection_start:%s:step_script\r\033[0K\033[36;1mExecuting "step_script" stage of the job script\033[0m\n' "$(date +%s)"
           "$shell" /foreman/main.sh
           result=$?
-          if [ "$result" -eq 0 ]; then "$shell" /foreman/after-success.sh; else "$shell" /foreman/after-failure.sh; fi
+          printf '\n\033[0Ksection_end:%s:step_script\r\033[0K\n' "$(date +%s)"
+          if [ "$result" -eq 0 ]; then after=/foreman/after-success.sh; else after=/foreman/after-failure.sh; fi
+          if [ -s "$after" ]; then
+            printf '\033[0Ksection_start:%s:after_script\r\033[0K\033[36;1mRunning after_script\033[0m\n' "$(date +%s)"
+            "$shell" "$after" || echo 'WARNING: after_script failed, but job will continue unaffected'
+            printf '\n\033[0Ksection_end:%s:after_script\r\033[0K\n' "$(date +%s)"
+          fi
           exit "$result"
           SCRIPT
             chmod 0644 "$scratch/entry.sh"
@@ -285,6 +326,7 @@ jobs:
               entry_command=("${image_entrypoint[@]:1}" "${entry_command[@]}")
             fi
             result=0
+            section_end
             # The host checks out the repository before starting the job
             # container, whose effective UID can differ from the host UID.
             timeout --kill-after=30 "$timeout" docker run --rm --pull never --name "$container" --label "foreman.execution=$EXECUTION_ID" --network "$container" \
@@ -300,8 +342,10 @@ jobs:
             # The job container is gone before helpers read the workspace.
             docker rm -f "$container" >/dev/null 2>&1 || true
             for (( i=0; i<service_index; i++ )); do docker rm -f "$container-s-$i" >/dev/null 2>&1 || true; done
-            if (( result == 0 )); then outcome=on_success; else outcome=on_failure; fi
+            if (( result == 0 )); then outcome=on_success; status_label=successful; cache_section=archive_cache; else outcome=on_failure; status_label=failed; cache_section=archive_cache_on_failure; fi
 
+            section_end
+            if jq -e --arg when "$outcome" 'any(.caches[]?; .push and .[$when])' "$scratch/config.json" >/dev/null; then section_start "$cache_section" "Saving cache for $status_label job"; fi
             while IFS= read -r cache; do
               [[ "$(jq -r .push <<< "$cache")" == true && "$(jq -r --arg when "$outcome" '.[$when]' <<< "$cache")" == true ]] || continue
               idx="$(jq -er .index <<< "$cache")"
@@ -314,13 +358,15 @@ jobs:
                 # Transfer ownership to the trusted host process before upload.
                 if sudo -n chown "$(id -u):$(id -g)" "$scratch/cache/$idx.zip" &&
                   "${transfer[@]}" -H "Authorization: Bearer $helper_token" -X PUT --data-binary @"$scratch/cache/$idx.zip" "$base/cache/$idx/0" >/dev/null; then
-                  echo "Cache uploaded"
+                  echo "Created cache"
                 else
                   echo "WARNING: cache upload failed"
                 fi
               fi
             done < <(jq -c '.caches[]?' "$scratch/config.json")
 
+            section_end
+            if jq -e --arg when "$outcome" 'any(.artifacts[]?; .[$when])' "$scratch/config.json" >/dev/null; then section_start "upload_artifacts_${outcome}" "Uploading artifacts for $status_label job"; fi
             while IFS= read -r artifact; do
               [[ "$(jq -r --arg when "$outcome" '.[$when]' <<< "$artifact")" == true ]] || continue
               idx="$(jq -er .index <<< "$artifact")"
@@ -335,6 +381,7 @@ jobs:
                 if (( result == 0 )); then result=1; fi
               fi
             done < <(jq -c '.artifacts[]?' "$scratch/config.json")
+            section_end
             return "$result"
           }
 
@@ -371,8 +418,15 @@ jobs:
           wait "$pid"
           exit_code=$?
           set -e
+          {
+            printf '\n'
+            section_start cleanup_file_variables 'Cleaning up project directory and file based variables'
+            cleanup_job
+            section_end
+            if (( exit_code == 0 )); then printf '\033[32;1mJob succeeded\033[0m\n'; else printf '\033[31;1mERROR: Job failed: exit code %s\033[0m\n' "$exit_code"; fi
+          } > "$scratch/final-trace"
           "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" \
-            -H 'X-Foreman-Final: true' --data-binary '' "$base/trace" -o "$scratch/masked"
+            -H 'X-Foreman-Final: true' -H 'Content-Type: application/octet-stream' --data-binary @"$scratch/final-trace" "$base/trace" -o "$scratch/masked"
           cat "$scratch/masked"
           printf '\n::%s::\n' "$marker"
           "${request[@]}" "${auth[@]}" -X POST -H 'Content-Type: application/json' \
@@ -406,17 +460,20 @@ jobs:
           created_user=false
           created_group=false
           created_root=false
-          cleanup() {
+          cleanup_job() {
             if [[ "$created_user" == true ]]; then
               sudo -n pkill -KILL -u "$job_user" 2>/dev/null || true
               if [[ "$os" == Darwin ]]; then
-                sudo -n dscl . -delete "/Users/$job_user" || true
+                if sudo -n dscl . -delete "/Users/$job_user"; then created_user=false; fi
               else
-                sudo -n userdel "$job_user" || true
+                if sudo -n userdel "$job_user"; then created_user=false; fi
               fi
             fi
-            if [[ "$created_group" == true ]]; then sudo -n dscl . -delete "/Groups/$job_user" || true; fi
-            if [[ "$created_root" == true ]]; then sudo -n find "$job_root" -depth -delete 2>/dev/null || true; fi
+            if [[ "$created_group" == true ]] && sudo -n dscl . -delete "/Groups/$job_user"; then created_group=false; fi
+            if [[ "$created_root" == true ]] && sudo -n find "$job_root" -depth -delete 2>/dev/null; then created_root=false; fi
+          }
+          cleanup() {
+            cleanup_job
             find "$scratch" -depth -delete 2>/dev/null || true
           }
           trap cleanup EXIT
@@ -510,6 +567,17 @@ jobs:
             (cd "$job_root" && sudo -n -u "$job_user" -- env -i HOME="$workspace" USER="$job_user" LOGNAME="$job_user" PATH="$safe_path" TERM=dumb /bin/bash -c 'cd "$HOME" && exec /bin/bash "$@"' _ "$@")
           }
           size_of() { wc -c < "$1" | tr -d '[:space:]'; }
+          section_end() {
+            if [[ -n "${active_section:-}" ]]; then
+              printf '\n\033[0Ksection_end:%s:%s\r\033[0K\n' "$(date +%s)" "$active_section"
+              active_section=""
+            fi
+          }
+          section_start() {
+            section_end
+            active_section="$1"
+            printf '\033[0Ksection_start:%s:%s\r\033[0K\033[36;1m%s\033[0m\n' "$(date +%s)" "$1" "$2"
+          }
           run_job() {
             local repo sha strategy depth job_token job_id timeout
             repo="$(jq -er .repository "$scratch/config.json")"
@@ -519,8 +587,16 @@ jobs:
             job_token="$(jq -er .job_token "$scratch/config.json")"
             job_id="$(jq -er .job_id "$scratch/config.json")"
             timeout="$(jq -er .timeout "$scratch/config.json")"
-            echo "Running with Foreman 3.0 · $os shell executor"
+            trap section_end EXIT
+            echo 'Running with Foreman 3.0'
+            printf '  on GitHub Actions %s %s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            section_start prepare_executor 'Preparing the "shell" executor'
+            printf 'Using Shell (bash) executor on %s...\n' "$os"
+            section_start prepare_script 'Preparing environment'
+            printf 'Running on %s...\n' "$(hostname)"
+            section_start get_sources 'Getting source from Git repository'
             if [[ "$strategy" == fetch || "$strategy" == clone ]]; then
+              if (( depth > 0 )); then printf 'Fetching changes with git depth set to %s...\n' "$depth"; else echo 'Fetching changes...'; fi
               git -C "$workspace" init --quiet
               git -C "$workspace" remote add origin "$repo"
               basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 | tr -d '\n')"
@@ -546,6 +622,7 @@ jobs:
               if (( ${#refs[@]} == 0 )); then refs=("$sha"); fi
               GIT_TERMINAL_PROMPT=0 git -C "$workspace" "${git_options[@]}" fetch --quiet "${fetch_args[@]}" origin "${refs[@]}"
               if [[ "$(jq -r 'if has("checkout") then .checkout else true end' "$scratch/config.json")" == true ]]; then
+                printf 'Checking out %.8s as detached HEAD...\n' "$sha"
                 lfs_skip=0
                 [[ "$(jq -r '.lfs_skip_smudge // false' "$scratch/config.json")" != true ]] || lfs_skip=1
                 GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$workspace" "${git_options[@]}" checkout --quiet --detach "$sha"
@@ -561,21 +638,31 @@ jobs:
                 fi
               fi
               unset basic git_options
+            else
+              echo 'Skipping Git repository setup'
             fi
             unset job_token
+            section_end
+            if jq -e 'any(.caches[]?; .pull)' "$scratch/config.json" >/dev/null; then section_start restore_cache 'Restoring cache'; fi
             while IFS= read -r cache; do
               [[ "$(jq -r .pull <<< "$cache")" == true ]] || continue
               idx="$(jq -er .index <<< "$cache")"
               alternatives="$(jq -er .alternates <<< "$cache")"
+              cache_found=false
               for (( alt=0; alt<=alternatives; alt++ )); do
                 if "${cache_fetch[@]}" -H "Authorization: Bearer $helper_token" "$base/cache/$idx/$alt" -o "$scratch/$idx.zip" 2>/dev/null; then
-                  helper_run cache-extractor --file "$scratch/$idx.zip" || echo "WARNING: cache extraction failed"
+                  if helper_run cache-extractor --file "$scratch/$idx.zip"; then echo 'Successfully extracted cache'; else echo 'WARNING: cache extraction failed'; fi
+                  cache_found=true
                   break
                 fi
               done
+              [[ "$cache_found" == true ]] || echo 'Cache not found'
             done < <(jq -c '.caches[]?' "$scratch/config.json")
+            section_end
+            if jq -e '.dependencies | length > 0' "$scratch/config.json" >/dev/null; then section_start download_artifacts 'Downloading artifacts'; fi
             while IFS= read -r dependency; do
               dep_id="$(jq -er .id <<< "$dependency")"
+              printf 'Downloading artifacts for job %s...\n' "$dep_id"
               helper_run artifacts-downloader --url "$base/dependencies" --id "$dep_id" --token "$helper_token"
             done < <(jq -c '.dependencies[]?' "$scratch/config.json")
             sudo -n chown -hR "$job_user" "$workspace"
@@ -585,19 +672,26 @@ jobs:
             (sleep "$timeout"; touch "$scratch/timed-out"; sudo -n pkill -KILL -u "$job_user" 2>/dev/null || true) &
             watchdog=$!
             result=0
+            section_start step_script 'Executing "step_script" stage of the job script'
             job_command "$scripts/main.sh" || result=$?
+            section_end
             if [[ -e "$scratch/timed-out" ]]; then
               result=124
-            elif (( result == 0 )); then
-              job_command "$scripts/after-success.sh" || true
             else
-              job_command "$scripts/after-failure.sh" || true
+              if (( result == 0 )); then after="$scripts/after-success.sh"; else after="$scripts/after-failure.sh"; fi
+              if [[ -s "$after" ]]; then
+                section_start after_script 'Running after_script'
+                job_command "$after" || echo 'WARNING: after_script failed, but job will continue unaffected'
+                section_end
+              fi
             fi
             if [[ -e "$scratch/timed-out" ]]; then result=124; fi
             kill "$watchdog" 2>/dev/null || true
             sudo -n pkill -KILL -u "$job_user" 2>/dev/null || true
             sudo -n chown -hR "$runner_user" "$workspace"
-            if (( result == 0 )); then outcome=on_success; else outcome=on_failure; fi
+            if (( result == 0 )); then outcome=on_success; status_label=successful; cache_section=archive_cache; else outcome=on_failure; status_label=failed; cache_section=archive_cache_on_failure; fi
+            section_end
+            if jq -e --arg when "$outcome" 'any(.caches[]?; .push and .[$when])' "$scratch/config.json" >/dev/null; then section_start "$cache_section" "Saving cache for $status_label job"; fi
             while IFS= read -r cache; do
               [[ "$(jq -r .push <<< "$cache")" == true && "$(jq -r --arg when "$outcome" '.[$when]' <<< "$cache")" == true ]] || continue
               idx="$(jq -er .index <<< "$cache")"
@@ -606,8 +700,12 @@ jobs:
               while IFS= read -r -d '' p; do args+=(--path "$p"); done < <(jq -j '.paths[]? | ., "\u0000"' <<< "$cache")
               [[ "$(jq -r .untracked <<< "$cache")" != true ]] || args+=(--untracked)
               rm -f "$archive"
-              if helper_run "${args[@]}" && [[ -f "$archive" ]]; then "${transfer[@]}" -H "Authorization: Bearer $helper_token" -X PUT --data-binary @"$archive" "$base/cache/$idx/0" >/dev/null || echo "WARNING: cache upload failed"; fi
+              if helper_run "${args[@]}" && [[ -f "$archive" ]]; then
+                if "${transfer[@]}" -H "Authorization: Bearer $helper_token" -X PUT --data-binary @"$archive" "$base/cache/$idx/0" >/dev/null; then echo 'Created cache'; else echo 'WARNING: cache upload failed'; fi
+              fi
             done < <(jq -c '.caches[]?' "$scratch/config.json")
+            section_end
+            if jq -e --arg when "$outcome" 'any(.artifacts[]?; .[$when])' "$scratch/config.json" >/dev/null; then section_start "upload_artifacts_${outcome}" "Uploading artifacts for $status_label job"; fi
             while IFS= read -r artifact; do
               [[ "$(jq -r --arg when "$outcome" '.[$when]' <<< "$artifact")" == true ]] || continue
               idx="$(jq -er .index <<< "$artifact")"
@@ -619,6 +717,7 @@ jobs:
               [[ "$(jq -r .untracked <<< "$artifact")" != true ]] || args+=(--untracked)
               if ! helper_run "${args[@]}"; then echo "ERROR: artifact upload failed"; if (( result == 0 )); then result=1; fi; fi
             done < <(jq -c '.artifacts[]?' "$scratch/config.json")
+            section_end
             return "$result"
           }
           log="$scratch/output"
@@ -645,7 +744,14 @@ jobs:
           set +e
           wait "$pid"; exit_code=$?
           set -e
-          "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" -H 'X-Foreman-Final: true' --data-binary '' "$base/trace" -o "$scratch/masked"
+          {
+            printf '\n'
+            section_start cleanup_file_variables 'Cleaning up project directory and file based variables'
+            cleanup_job
+            section_end
+            if (( exit_code == 0 )); then printf '\033[32;1mJob succeeded\033[0m\n'; else printf '\033[31;1mERROR: Job failed: exit code %s\033[0m\n' "$exit_code"; fi
+          } > "$scratch/final-trace"
+          "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" -H 'X-Foreman-Final: true' -H 'Content-Type: application/octet-stream' --data-binary @"$scratch/final-trace" "$base/trace" -o "$scratch/masked"
           cat "$scratch/masked"
           printf '\n::%s::\n' "$marker"
           "${request[@]}" "${auth[@]}" -X POST -H 'Content-Type: application/json' --data "$(jq -nc --argjson code "$exit_code" '{exit_code:$code}')" "$base/finish" -o /dev/null
@@ -758,28 +864,61 @@ jobs:
             $deadline = [DateTime]::UtcNow.AddSeconds($config.timeout)
             $marker = [guid]::NewGuid().ToString('N')
             Write-Output "::stop-commands::$marker"
-            function Send-Trace($Path, [ref]$position) {
+            function Send-Trace($Path, [ref]$position, [switch]$Flush) {
               $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
               try {
-                $stream.Position = $position.Value
                 $buffer = [byte[]]::new(65536)
-                while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                while ($true) {
+                  $stream.Position = $position.Value
+                  $count = $stream.Read($buffer, 0, $buffer.Length)
+                  if ($count -eq 0) { break }
+                  # Keep partial stdout and stderr lines in their own files
+                  # until complete, as the two streams are polled separately.
+                  if (!$Flush) {
+                    $lineEnd = $count - 1
+                    while ($lineEnd -ge 0 -and $buffer[$lineEnd] -ne 10) { $lineEnd-- }
+                    if ($lineEnd -ge 0) { $count = $lineEnd + 1 }
+                    elseif ($count -lt $buffer.Length) { break }
+                  }
                   $chunk = $buffer[0..($count-1)]
                   [IO.File]::WriteAllBytes("$scratch/chunk", $chunk)
                   $traceHeaders = $headers.Clone()
                   $traceHeaders['X-Foreman-Offset'] = [string]$script:offset
-                  Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $traceHeaders -ContentType 'application/octet-stream' -InFile "$scratch/chunk" -OutFile "$scratch/masked"
+                  Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $traceHeaders -ContentType 'application/octet-stream' -InFile "$scratch/chunk" -OutFile "$scratch/masked" -MaximumRetryCount 3 -RetryIntervalSec 2
                   [Console]::Write([IO.File]::ReadAllText("$scratch/masked"))
                   $position.Value += $count
                   $script:offset += $count
                 }
               } finally { $stream.Dispose() }
             }
+            function Write-TraceText([string]$Text) {
+              [IO.File]::WriteAllText("$scratch/trace-message", $Text, [Text.UTF8Encoding]::new($false))
+              $position = 0L
+              Send-Trace "$scratch/trace-message" ([ref]$position) -Flush
+            }
+            function Stop-TraceSection {
+              if ($script:activeSection) {
+                Write-TraceText "`n`e[0Ksection_end:$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()):$($script:activeSection)`r`e[0K`n"
+                $script:activeSection = $null
+              }
+            }
+            function Start-TraceSection([string]$Name, [string]$Title) {
+              Stop-TraceSection
+              $script:activeSection = $Name
+              Write-TraceText "`e[0Ksection_start:$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()):${Name}`r`e[0K`e[36;1m${Title}`e[0m`n"
+            }
             $env:FF_USE_FASTZIP = 'true'
             $script:traceReady = $true
             Push-Location $workspace
             try {
+              Write-TraceText "Running with Foreman 3.0`n  on GitHub Actions $env:RUNNER_OS $env:RUNNER_ARCH`n"
+              Start-TraceSection prepare_executor 'Preparing the "shell" executor'
+              Write-TraceText "Using Shell (pwsh) executor on Windows...`n"
+              Start-TraceSection prepare_script 'Preparing environment'
+              Write-TraceText "Running on $env:COMPUTERNAME...`n"
+              Start-TraceSection get_sources 'Getting source from Git repository'
               if ($config.git_strategy -in @('fetch','clone')) {
+                if ($config.depth -gt 0) { Write-TraceText "Fetching changes with git depth set to $($config.depth)...`n" } else { Write-TraceText "Fetching changes...`n" }
                 Native git @('init','--quiet')
                 Native git @('remote','add','origin',$config.repository)
                 $basic = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("gitlab-ci-token:$($config.job_token)"))
@@ -795,6 +934,7 @@ jobs:
                 $env:GIT_TERMINAL_PROMPT = '0'
                 Native git ($fetch + @('origin') + $refs)
                 if ($config.checkout -ne $false) {
+                  Write-TraceText "Checking out $($config.sha.Substring(0, 8)) as detached HEAD...`n"
                   $env:GIT_LFS_SKIP_SMUDGE = if ($config.lfs_skip_smudge) { '1' } else { '0' }
                   Native git ($gitOptions + @('checkout','--quiet','--detach',$config.sha))
                   if ($config.submodule_strategy -in @('normal','recursive')) {
@@ -807,19 +947,28 @@ jobs:
                 }
                 Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
                 Remove-Variable basic,gitOptions,fetch
-              }
+              } else { Write-TraceText "Skipping Git repository setup`n" }
+              Stop-TraceSection
+              if (@($config.caches | Where-Object { $_.pull }).Count -gt 0) { Start-TraceSection restore_cache 'Restoring cache' }
               foreach ($cache in $config.caches) {
                 if (!$cache.pull) { continue }
                 $archive = "$scratch/cache-$($cache.index).zip"
+                $cacheFound = $false
                 for ($alt = 0; $alt -le $cache.alternates; $alt++) {
                   try {
                     Invoke-WebRequest -Uri "$base/cache/$($cache.index)/$alt" -Headers $helperHeaders -OutFile $archive
                     Native $helper @('cache-extractor','--file',$archive)
+                    Write-TraceText "Successfully extracted cache`n"
+                    $cacheFound = $true
                     break
-                  } catch { Write-Output 'Cache unavailable' }
+                  } catch { }
                 }
+                if (!$cacheFound) { Write-TraceText "Cache not found or extraction failed`n" }
               }
+              Stop-TraceSection
+              if (@($config.dependencies | Where-Object { $_ }).Count -gt 0) { Start-TraceSection download_artifacts 'Downloading artifacts' }
               foreach ($dependency in $config.dependencies) {
+                Write-TraceText "Downloading artifacts for job $($dependency.id)...`n"
                 Native $helper @('artifacts-downloader','--url',"$base/dependencies",'--id',[string]$dependency.id,'--token',$auth.helper_token)
               }
               Native icacls.exe @($workspace, '/grant:r', "*${sid}:(OI)(CI)M", '/T', '/Q')
@@ -836,19 +985,35 @@ jobs:
                     Invoke-RestMethod -Method Post -Uri "$base/heartbeat" -Headers $headers | Out-Null
                     $script:nextHeartbeat = [DateTime]::UtcNow.AddSeconds(15)
                   }
-                  if ([DateTime]::UtcNow -ge $deadline) { Stop-BuildProcesses; return 124 }
+                  if ([DateTime]::UtcNow -ge $deadline) {
+                    Stop-BuildProcesses
+                    $proc.WaitForExit(5000) | Out-Null
+                    Send-Trace $out ([ref]$outPosition) -Flush
+                    Send-Trace $err ([ref]$errPosition) -Flush
+                    Write-TraceText "ERROR: Job execution exceeded the job timeout`n"
+                    return 124
+                  }
                   Start-Sleep -Seconds 2
                   $proc.Refresh()
                 } until ($proc.HasExited)
-                Send-Trace $out ([ref]$outPosition)
-                Send-Trace $err ([ref]$errPosition)
                 $proc.WaitForExit()
+                Send-Trace $out ([ref]$outPosition) -Flush
+                Send-Trace $err ([ref]$errPosition) -Flush
                 return $proc.ExitCode
               }
+              Start-TraceSection step_script 'Executing "step_script" stage of the job script'
               $result = Run-Stage script
-              if ($result -eq 0) { Run-Stage after-success | Out-Null; $outcome = 'on_success' }
-              else { if ($result -ne 124) { Run-Stage after-failure | Out-Null }; $outcome = 'on_failure' }
+              Stop-TraceSection
+              if ($result -eq 0) { $outcome = 'on_success'; $statusLabel = 'successful'; $cacheSection = 'archive_cache'; $after = 'after-success' }
+              else { $outcome = 'on_failure'; $statusLabel = 'failed'; $cacheSection = 'archive_cache_on_failure'; $after = 'after-failure' }
+              if ($result -ne 124 -and (Get-Item "$scripts/$after.ps1").Length -gt 0) {
+                Start-TraceSection after_script 'Running after_script'
+                if ((Run-Stage $after) -ne 0) { Write-TraceText "WARNING: after_script failed, but job will continue unaffected`n" }
+                Stop-TraceSection
+              }
               Stop-BuildProcesses
+              Stop-TraceSection
+              if (@($config.caches | Where-Object { $_.push -and $_.$outcome }).Count -gt 0) { Start-TraceSection $cacheSection "Saving cache for $statusLabel job" }
               foreach ($cache in $config.caches) {
                 if (!$cache.push -or !$cache.$outcome) { continue }
                 $archive = "$scratch/cache-$($cache.index).zip"
@@ -858,9 +1023,11 @@ jobs:
                 if ($cache.untracked) { $argsList += '--untracked' }
                 try {
                   Native $helper $argsList
-                  if (Test-Path $archive) { Invoke-WebRequest -Method Put -Uri "$base/cache/$($cache.index)/0" -Headers $helperHeaders -InFile $archive | Out-Null }
-                } catch { Write-Output 'Cache upload failed' }
+                  if (Test-Path $archive) { Invoke-WebRequest -Method Put -Uri "$base/cache/$($cache.index)/0" -Headers $helperHeaders -InFile $archive | Out-Null; Write-TraceText "Created cache`n" }
+                } catch { Write-TraceText "WARNING: cache upload failed`n" }
               }
+              Stop-TraceSection
+              if (@($config.artifacts | Where-Object { $_.$outcome }).Count -gt 0) { Start-TraceSection "upload_artifacts_$outcome" "Uploading artifacts for $statusLabel job" }
               foreach ($artifact in $config.artifacts) {
                 if (!$artifact.$outcome) { continue }
                 $argsList = @('artifacts-uploader','--url',"$base/artifacts/$($artifact.index)",'--id',[string]$config.job_id,'--token',$auth.helper_token,'--name',$artifact.name,'--artifact-type',$artifact.type,'--artifact-format',$artifact.format,'--compression-level',($artifact.compression_level ?? 'default'))
@@ -868,18 +1035,31 @@ jobs:
                 foreach ($path in $artifact.exclude) { $argsList += @('--exclude',$path) }
                 if ($artifact.expire_in) { $argsList += @('--expire-in',$artifact.expire_in) }
                 if ($artifact.untracked) { $argsList += '--untracked' }
-                try { Native $helper $argsList } catch { if ($result -eq 0) { $result = 1 } }
+                try { Native $helper $argsList } catch { Write-TraceText "ERROR: artifact upload failed`n"; if ($result -eq 0) { $result = 1 } }
               }
-              $finalHeaders = $headers.Clone()
-              $finalHeaders['X-Foreman-Offset'] = [string]$offset
-              $finalHeaders['X-Foreman-Final'] = 'true'
-              Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $finalHeaders -ContentType 'application/octet-stream' -Body '' -OutFile "$scratch/masked"
-              [Console]::Write([IO.File]::ReadAllText("$scratch/masked"))
-              $script:traceReady = $false
-              Write-Output "`n::${marker}::"
-              Invoke-RestMethod -Method Post -Uri "$base/finish" -Headers $headers -ContentType 'application/json' -Body (@{exit_code=$result} | ConvertTo-Json -Compress) | Out-Null
-              exit $result
+            } catch {
+              $result = 1
+              $message = $_.Exception.Message.Replace($auth.token, '[MASKED]').Replace($auth.helper_token, '[MASKED]')
+              Write-TraceText "ERROR: $message`n"
             } finally { Pop-Location }
+            Start-TraceSection cleanup_file_variables 'Cleaning up project directory and file based variables'
+            Stop-BuildProcesses
+            Remove-LocalUser -Name $username -ErrorAction SilentlyContinue
+            $created = $false
+            Remove-Item -LiteralPath $jobRoot -Recurse -Force -ErrorAction SilentlyContinue
+            $rootCreated = Test-Path -LiteralPath $jobRoot
+            Stop-TraceSection
+            $finalMessage = if ($result -eq 0) { "`e[32;1mJob succeeded`e[0m`n" } else { "`e[31;1mERROR: Job failed: exit code $result`e[0m`n" }
+            [IO.File]::WriteAllText("$scratch/final-trace", $finalMessage, [Text.UTF8Encoding]::new($false))
+            $finalHeaders = $headers.Clone()
+            $finalHeaders['X-Foreman-Offset'] = [string]$script:offset
+            $finalHeaders['X-Foreman-Final'] = 'true'
+            Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $finalHeaders -ContentType 'application/octet-stream' -InFile "$scratch/final-trace" -OutFile "$scratch/masked" -MaximumRetryCount 3 -RetryIntervalSec 2
+            [Console]::Write([IO.File]::ReadAllText("$scratch/masked"))
+            $script:traceReady = $false
+            Write-Output "`n::${marker}::"
+            Invoke-RestMethod -Method Post -Uri "$base/finish" -Headers $headers -ContentType 'application/json' -Body (@{exit_code=$result} | ConvertTo-Json -Compress) -MaximumRetryCount 3 -RetryIntervalSec 2 | Out-Null
+            exit $result
           } finally {
             if ($created) { Stop-BuildProcesses; Remove-LocalUser -Name $username -ErrorAction SilentlyContinue }
             if ($rootCreated) { Remove-Item -LiteralPath $jobRoot -Recurse -Force -ErrorAction SilentlyContinue }

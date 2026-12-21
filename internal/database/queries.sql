@@ -98,6 +98,13 @@ UPDATE executions SET trace_raw_offset = sqlc.arg(raw_offset),
     updated_at = now()
 WHERE id = sqlc.arg(id) AND state = 'running' AND trace_raw_offset = sqlc.arg(previous_raw_offset);
 
+-- name: FinalizeFailedExecutionTrace :execrows
+UPDATE executions SET trace_offset = sqlc.arg(output_offset), trace_crc = sqlc.arg(crc),
+    trace_pending = NULL, trace_last_offset = NULL, trace_last_hash = NULL,
+    trace_last_output = NULL, trace_finalized = TRUE, updated_at = now()
+WHERE id = sqlc.arg(id) AND state NOT IN ('succeeded', 'failed', 'canceled')
+  AND failure_reason = sqlc.arg(failure_reason) AND trace_offset = sqlc.arg(previous_offset);
+
 -- name: RequestExecutionFinish :execrows
 UPDATE executions SET state = 'finishing', exit_code = $2, updated_at = now()
 WHERE id = $1 AND state = 'running' AND trace_finalized;

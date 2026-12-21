@@ -1,9 +1,27 @@
+// Copyright (C) 2026 Project Tick.
+// All Rights Reserved.
+//
+// Unless explicitly acquired and licensed from Licensor under another
+// license, the contents of this file are subject to the Reciprocal Public
+// License ("RPL") Version 1.5, or subsequent versions as allowed by the RPL,
+// and You may not copy or use this file in either source code or executable
+// form, except in compliance with the terms and conditions of the RPL.
+//
+// All software distributed under the RPL is provided strictly on an "AS
+// IS" basis, WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESS OR IMPLIED, AND
+// LICENSOR HEREBY DISCLAIMS ALL SUCH WARRANTIES, INCLUDING WITHOUT
+// LIMITATION, ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+// PURPOSE, QUIET ENJOYMENT, OR NON-INFRINGEMENT. See the RPL for specific
+// language governing rights and limitations under the RPL.
+
 package manager
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -195,9 +213,46 @@ func (m *Manager) fail(ctx context.Context, rec database.Execution, job *spec.Jo
 			}
 		}
 	}
-	result := m.coordinator.Finish(job, common.Failed, common.RunnerSystemFailure, 1, traceOutput(rec))
+	failureReason, exitCode := common.RunnerSystemFailure, 1
+	message := fmt.Sprintf("\n\x1b[31;1mERROR: Job failed (system failure): %s\x1b[0m\n", strings.ReplaceAll(reason, "_", " "))
+	if reason == "execution_timeout" {
+		failureReason, exitCode = common.JobExecutionTimeout, 124
+		message = "\n\x1b[31;1mERROR: Job failed: execution exceeded the job timeout\x1b[0m\n"
+	}
+	// A finalized trace with no last worker offset already contains this
+	// manager-generated footer, so retries only repeat the status update.
+	if !rec.TraceFinalized || rec.TraceLastOffset.Valid {
+		pending, err := m.cipher.OpenTrace(rec.ID, rec.TracePending)
+		if err != nil {
+			return err
+		}
+		body, _ := execution.MaskChunk(pending, []byte(message), execution.MaskedValues(job), true)
+		end := rec.TraceOffset + int64(len(body))
+		patch := m.coordinator.PatchTrace(job, body, int(rec.TraceOffset))
+		if patch.CancelRequested {
+			return m.finish(ctx, rec, "canceled", "gitlab_canceled")
+		}
+		if (patch.State != common.PatchSucceeded && patch.State != common.PatchRangeMismatch) || int64(patch.SentOffset) != end {
+			return m.reconcileTerminal(ctx, rec, job, "GitLab did not acknowledge the failure trace")
+		}
+		crc := int64(crc32.Update(uint32(rec.TraceCrc), crc32.IEEETable, body))
+		count, err := m.queries.FinalizeFailedExecutionTrace(ctx, database.FinalizeFailedExecutionTraceParams{
+			ID: rec.ID, FailureReason: reason, PreviousOffset: rec.TraceOffset, OutputOffset: end, Crc: crc,
+		})
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return fmt.Errorf("execution trace changed")
+		}
+		rec.TraceOffset, rec.TraceCrc = end, crc
+	}
+	result := m.coordinator.Finish(job, common.Failed, failureReason, exitCode, traceOutput(rec))
 	if result.CancelRequested {
 		return m.finish(ctx, rec, "canceled", "gitlab_canceled")
+	}
+	if result.State == common.UpdateAcceptedButNotCompleted {
+		return river.JobSnooze(5 * time.Second)
 	}
 	if result.State != common.UpdateSucceeded {
 		return m.reconcileTerminal(ctx, rec, job, "GitLab did not confirm final job status")

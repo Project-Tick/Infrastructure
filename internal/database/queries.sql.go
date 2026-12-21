@@ -266,6 +266,36 @@ func (q *Queries) DeleteVerifiedEmails(ctx context.Context, gitlabID int64) erro
 	return err
 }
 
+const finalizeFailedExecutionTrace = `-- name: FinalizeFailedExecutionTrace :execrows
+UPDATE executions SET trace_offset = $1, trace_crc = $2,
+    trace_pending = NULL, trace_last_offset = NULL, trace_last_hash = NULL,
+    trace_last_output = NULL, trace_finalized = TRUE, updated_at = now()
+WHERE id = $3 AND state NOT IN ('succeeded', 'failed', 'canceled')
+  AND failure_reason = $4 AND trace_offset = $5
+`
+
+type FinalizeFailedExecutionTraceParams struct {
+	OutputOffset   int64  `json:"output_offset"`
+	Crc            int64  `json:"crc"`
+	ID             string `json:"id"`
+	FailureReason  string `json:"failure_reason"`
+	PreviousOffset int64  `json:"previous_offset"`
+}
+
+func (q *Queries) FinalizeFailedExecutionTrace(ctx context.Context, arg FinalizeFailedExecutionTraceParams) (int64, error) {
+	result, err := q.db.Exec(ctx, finalizeFailedExecutionTrace,
+		arg.OutputOffset,
+		arg.Crc,
+		arg.ID,
+		arg.FailureReason,
+		arg.PreviousOffset,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const finishExecution = `-- name: FinishExecution :execrows
 UPDATE executions
 SET state = $1, failure_reason = $2,
