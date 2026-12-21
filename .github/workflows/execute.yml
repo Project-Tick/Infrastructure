@@ -46,11 +46,11 @@ jobs:
             mapfile -t owned < <(docker ps -aq --filter "label=foreman.execution=$EXECUTION_ID")
             if (( ${#owned[@]} )); then docker rm -f "${owned[@]}" >/dev/null 2>&1 || true; fi
             docker network rm "$container" >/dev/null 2>&1 || true
-            find "$scratch" -depth -mindepth 1 -delete 2>/dev/null || true
-            rmdir "$scratch" 2>/dev/null || true
+            # Job files can belong to the build image's UID.
+            sudo -n rm -rf -- "$scratch" 2>/dev/null || true
           }
           trap cleanup EXIT
-          mkdir "$scratch/workspace" "$scratch/cache" "$scratch/docker"
+          mkdir "$scratch/workspace" "$scratch/workspace.tmp" "$scratch/cache" "$scratch/docker"
           export DOCKER_CONFIG="$scratch/docker"
 
           # OIDC and execution credentials exist only in this trusted shell.
@@ -209,6 +209,24 @@ jobs:
               helper_run artifacts-downloader --url "$base/dependencies" --id "$dep_id" --token "$helper_token"
             done < <(jq -c '.dependencies[]?' "$scratch/config.json")
 
+            # The upstream shell also writes file variables and temporary
+            # files beside CI_PROJECT_DIR. Both directories must be writable
+            # by the image's configured user, including non-root analyzers.
+            wait "$main_pull_pid"
+            main_pull_pid=""
+            image_user="$(docker image inspect --format '{{.Config.User}}' "$image")"
+            case "${image_user%%:*}" in
+              ''|root|0) ;;
+              *)
+                identity="$(docker run --rm --pull never --network none --cap-drop ALL \
+                  --security-opt no-new-privileges --label "foreman.execution=$EXECUTION_ID" \
+                  --entrypoint /bin/sh "$image" -c 'printf "%s:%s\n" "$(id -u)" "$(id -g)"')"
+                [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || { echo "ERROR: cannot determine build container user"; return 1; }
+                sudo -n chown -hR -- "$identity" "$scratch/workspace" "$scratch/workspace.tmp"
+                ;;
+            esac
+            sudo -n chmod 0777 "$scratch/workspace"
+
             docker network create "$container" >/dev/null
             service_index=0
             health_pids=()
@@ -245,11 +263,7 @@ jobs:
               service_index=$((service_index+1))
             done < <(jq -c '.services[]?' "$scratch/config.json")
             for health_pid in "${health_pids[@]}"; do wait "$health_pid"; done
-            wait "$main_pull_pid"
-            main_pull_pid=""
-
             chmod 0644 "$scratch/main.sh" "$scratch/after-success.sh" "$scratch/after-failure.sh"
-            chmod 0777 "$scratch/workspace"
             cat > "$scratch/entry.sh" <<'SCRIPT'
           #!/bin/sh
           set +e
@@ -277,6 +291,7 @@ jobs:
               --security-opt no-new-privileges \
               --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/workspace \
               --mount "type=bind,source=$scratch/workspace,target=/workspace" \
+              --mount "type=bind,source=$scratch/workspace.tmp,target=/workspace.tmp" \
               --mount "type=bind,source=$scratch/main.sh,target=/foreman/main.sh,readonly" \
               --mount "type=bind,source=$scratch/after-success.sh,target=/foreman/after-success.sh,readonly" \
               --mount "type=bind,source=$scratch/after-failure.sh,target=/foreman/after-failure.sh,readonly" \
