@@ -91,6 +91,7 @@ jobs:
           helper_run() {
             docker run --rm --label "foreman.execution=$EXECUTION_ID" \
               --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges \
+              --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/workspace \
               --mount "type=bind,source=$scratch/workspace,target=/workspace" \
               --mount "type=bind,source=$scratch/cache,target=/cache" \
               --workdir /workspace --entrypoint /usr/bin/gitlab-runner-helper "$helper" "$@"
@@ -221,8 +222,11 @@ jobs:
               entry_command=("${image_entrypoint[@]:1}" "${entry_command[@]}")
             fi
             result=0
+            # The host checks out the repository before starting the job
+            # container, whose effective UID can differ from the host UID.
             timeout --kill-after=30 "$timeout" docker run --rm --pull never --name "$container" --label "foreman.execution=$EXECUTION_ID" --network "$container" \
               --security-opt no-new-privileges \
+              --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/workspace \
               --mount "type=bind,source=$scratch/workspace,target=/workspace" \
               --mount "type=bind,source=$scratch/main.sh,target=/foreman/main.sh,readonly" \
               --mount "type=bind,source=$scratch/after-success.sh,target=/foreman/after-success.sh,readonly" \
