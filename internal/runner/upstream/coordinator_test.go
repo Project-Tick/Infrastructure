@@ -21,11 +21,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/execution"
 )
 
 func TestCoordinatorProtocol(t *testing.T) {
@@ -43,6 +45,9 @@ func TestCoordinatorProtocol(t *testing.T) {
 			var request common.JobRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Token != "glrt-test" || request.SystemID != "s_test" {
 				t.Error("invalid job request")
+			}
+			if !request.Info.Features.JobInputs || !request.Info.Features.ImageExecutorOpts || !request.Info.Features.ServiceExecutorOpts || !request.Info.Features.MultiBuildSteps {
+				t.Error("supported execution options were not advertised")
 			}
 			w.WriteHeader(http.StatusCreated)
 			w.Write([]byte(`{"id":42,"token":"job-token","job_scoped_runner_token":"scoped-token","job_info":{"project_id":9,"name":"build"},"git_info":{"repo_url":"https://gitlab.example.test/project.git","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"runner_info":{"timeout":120},"inputs":[],"steps":[]}`))
@@ -165,5 +170,112 @@ func TestSubmodulesCompressionAndPrivilegedServices(t *testing.T) {
 	cfg.AllowPrivilegedServices([]string{"docker:*-dind"})
 	if !cfg.Services[0].Privileged || cfg.Services[1].Privileged {
 		t.Fatal("privileged service allowlist not honored")
+	}
+}
+
+func TestJobInputsAndDockerOptions(t *testing.T) {
+	var job spec.Job
+	input := `{
+		"id": 42, "token": "job-token",
+		"git_info": {"repo_url": "https://gitlab.example.org/group/project.git", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "repo_object_format": "sha256"},
+		"inputs": [{"key":"tag","value":{"type":"string","content":"trixie-slim"}}, {"key":"uid","value":{"type":"number","content":1001}}],
+		"image": {"name": "debian:${{ job.inputs.tag }}", "executor_opts":{"docker":{"platform":"linux/arm64/v8","user":"${{ job.inputs.uid }}:1001"}}},
+		"steps": [{"name":"script", "script":["echo ${{ job.inputs.tag }}"]}],
+		"cache": [{"key":"cache-${{ job.inputs.tag }}","paths":["cache"]}],
+		"artifacts": [{"name":"build-${{ job.inputs.tag }}","paths":["public"]}],
+		"services": [{"name":"redis:7-alpine","executor_opts":{"docker":{"platform":"arm64/v8","user":"999"}},"variables":[{"key":"HEALTHCHECK_TCP_PORT","value":"6379"}]}],
+		"variables": [{"key":"GIT_FETCH_EXTRA_FLAGS","value":"--prune --tags --jobs 4"},{"key":"GIT_SUBMODULE_UPDATE_FLAGS","value":"--remote --jobs=2"},{"key":"GIT_LFS_PULL_FLAGS","value":"--include=assets/** --exclude generated/**"},{"key":"AFTER_SCRIPT_IGNORE_ERRORS","value":"false"},{"key":"RUNNER_SCRIPT_TIMEOUT","value":"30s"},{"key":"RUNNER_AFTER_SCRIPT_TIMEOUT","value":"1m"}]
+	}`
+	if err := json.Unmarshal([]byte(input), &job); err != nil {
+		t.Fatal(err)
+	}
+	if err := ExpandJobInputs(&job); err != nil {
+		t.Fatal(err)
+	}
+	if job.Inputs.Len() != 0 || job.Cache[0].Key != "cache-trixie-slim" {
+		t.Fatal("job inputs were not resolved before persistence")
+	}
+	cfg, err := ValidateForExecutor(&job, "ubuntu-24.04-arm", "https://gitlab.example.org", "docker", "execution")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Image != "debian:trixie-slim" || cfg.ImagePlatform != "linux/arm64/v8" || cfg.ImageUser != "1001:1001" || cfg.ObjectFormat != "sha256" || cfg.AfterScriptIgnoreErrors {
+		t.Fatalf("invalid job configuration: %#v", cfg)
+	}
+	if cfg.Services[0].Platform != "linux/arm64/v8" || cfg.Services[0].User != "999" || cfg.Services[0].HealthPort != 6379 || cfg.Artifacts[0].Name != "build-trixie-slim" {
+		t.Fatal("service or artifact options were lost")
+	}
+	if !slices.Equal(cfg.FetchFlags, []string{"--prune", "--tags", "--jobs", "4"}) || !slices.Equal(cfg.SubmoduleFlags, []string{"--remote", "--jobs=2"}) {
+		t.Fatal("Git options were lost")
+	}
+	if !slices.Equal(cfg.LFSPullFlags, []string{"--include=assets/**", "--exclude", "generated/**"}) {
+		t.Fatal("Git LFS options were lost")
+	}
+	if cfg.ScriptTimeout != 30 || cfg.AfterScriptTimeout != 60 || !cfg.AfterTimeoutExplicit {
+		t.Fatal("Stage timeouts were lost")
+	}
+	script, err := Script(context.Background(), &job, common.StepToBuildStage(job.Steps[0]))
+	if err != nil || !strings.Contains(script, "echo trixie-slim") {
+		t.Fatalf("job script does not contain the resolved input: %v", err)
+	}
+	job.Variables = spec.Variables{{Key: "GIT_STRATEGY", Value: "clone"}, {Key: "FF_USE_GIT_NATIVE_CLONE", Value: "true"}, {Key: "GIT_CLONE_EXTRA_FLAGS", Value: "--no-tags --depth 2"}, {Key: "CI_DEBUG_SERVICES", Value: "true"}}
+	cfg, err = ValidateJob(&job, "ubuntu-latest", "https://gitlab.example.org")
+	if err != nil || !cfg.NativeClone || !cfg.DebugServices || !cfg.AfterScriptIgnoreErrors || !slices.Equal(cfg.CloneFlags, []string{"--no-tags", "--depth", "2"}) {
+		t.Fatalf("native clone and service debugging options were lost: %v", err)
+	}
+	for _, flag := range []string{"--upload-pack=/bin/sh", "--jobs --tags", "--reference /etc", "origin", "--config=core.hooksPath=/tmp"} {
+		job.Variables = spec.Variables{{Key: "GIT_FETCH_EXTRA_FLAGS", Value: flag}}
+		if _, err := ValidateJob(&job, "ubuntu-latest", "https://gitlab.example.org"); err == nil {
+			t.Fatalf("unsafe Git fetch option accepted: %q", flag)
+		}
+	}
+	for _, flags := range []string{"--include --exclude", "https://other.example.org", "--unknown", "--exclude"} {
+		job.Variables = spec.Variables{{Key: "GIT_LFS_PULL_FLAGS", Value: flags}}
+		if _, err := ValidateJob(&job, "ubuntu-latest", "https://gitlab.example.org"); err == nil {
+			t.Fatalf("invalid Git LFS option accepted: %q", flags)
+		}
+	}
+}
+
+func TestRunStepsPreparationAndPersistence(t *testing.T) {
+	for _, tc := range []struct{ executor, label, command string }{
+		{"docker", "ubuntu-latest", "/foreman/step-runner ci"},
+		{"shell", "ubuntu-latest", "/tmp/foreman-job-execution/scripts/step-runner ci"},
+		{"macos", "macos-latest", "/tmp/foreman-job-execution/scripts/step-runner ci"},
+		{"windows", "windows-latest", "C:/foreman-job-execution/scripts/step-runner.exe"},
+	} {
+		t.Run(tc.executor, func(t *testing.T) {
+			job := &spec.Job{ID: 42, Token: "job-token", GitInfo: spec.GitInfo{RepoURL: "https://gitlab.example.org/project.git", Sha: strings.Repeat("a", 40)}}
+			encoded, err := json.Marshal(`[{"name":"hello","script":"echo hello"}]`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(encoded, &job.Run); err != nil {
+				t.Fatal(err)
+			}
+			if err := PrepareJob(job); err != nil {
+				t.Fatal(err)
+			}
+			cipher, err := execution.NewPayloadCipher("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := cipher.Seal("execution", job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err = cipher.Open("execution", payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := ValidateForExecutor(job, tc.label, "https://gitlab.example.org", tc.executor, "execution")
+			if err != nil || !cfg.UseStepRunner || !strings.Contains(job.Variables.Value("STEPS"), "echo hello") {
+				t.Fatalf("run job was not prepared for execution: %v", err)
+			}
+			script, err := ScriptForExecutor(context.Background(), job, common.StepToBuildStage(job.Steps[0]), "", tc.executor, "execution")
+			if err != nil || !strings.Contains(script, tc.command) {
+				t.Fatalf("step runner command missing: %v", err)
+			}
+		})
 	}
 }

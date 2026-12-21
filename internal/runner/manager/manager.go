@@ -199,7 +199,12 @@ func (m *Manager) pollOnce(ctx context.Context) (bool, error) {
 	}
 
 	id := execution.NewID()
-	label, reason := m.selectRunner(job, id)
+	label, reason := m.cfg.Runner.DefaultLabel, ""
+	if err := upstream.PrepareJob(job); err != nil {
+		reason = err.Error()
+	} else {
+		label, reason = m.selectRunner(job, id)
+	}
 	payload, err := m.cipher.Seal(id, job)
 	if err != nil {
 		return false, err

@@ -106,8 +106,8 @@ WHERE id = sqlc.arg(id) AND state NOT IN ('succeeded', 'failed', 'canceled')
   AND failure_reason = sqlc.arg(failure_reason) AND trace_offset = sqlc.arg(previous_offset);
 
 -- name: RequestExecutionFinish :execrows
-UPDATE executions SET state = 'finishing', exit_code = $2, updated_at = now()
-WHERE id = $1 AND state = 'running' AND trace_finalized;
+UPDATE executions SET state = 'finishing', exit_code = $2, failure_reason = $3, updated_at = now()
+WHERE id = $1 AND state = 'running' AND (trace_finalized OR sqlc.arg(trace_incomplete)::boolean) AND failure_reason = '';
 
 -- name: RecordOIDCNonce :execrows
 INSERT INTO execution_oidc_nonces (jti_hash, execution_id)

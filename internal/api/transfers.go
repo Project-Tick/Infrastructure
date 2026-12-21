@@ -41,7 +41,7 @@ import (
 
 type TransferCoordinator interface {
 	UploadArtifact(*spec.Job, upstream.ArtifactPlan, string, string) (common.UploadState, error)
-	DownloadArtifact(spec.Dependency, io.WriteCloser) common.DownloadState
+	DownloadArtifact(spec.Dependency, io.WriteCloser, *bool) common.DownloadState
 }
 
 func (a *ExecutionAPI) transferRoutes(r chi.Router) {
@@ -216,18 +216,46 @@ func (a *ExecutionAPI) uploadArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 type limitedFile struct {
-	*os.File
-	left int64
+	File    *os.File
+	limit   int64
+	written int64
 }
 
 func (f *limitedFile) Write(b []byte) (int, error) {
-	if int64(len(b)) > f.left {
+	if int64(len(b)) > f.limit-f.written {
 		return 0, fmt.Errorf("artifact size limit")
 	}
 	n, err := f.File.Write(b)
-	f.left -= int64(n)
+	f.written += int64(n)
 	return n, err
 }
+
+// The upstream client can write artifacts using parallel ranges. Enforce
+// the same size limit on random-access writes and on truncation; embedding
+// os.File would also allow io.Copy to bypass Write through ReadFrom.
+func (f *limitedFile) WriteAt(b []byte, offset int64) (int, error) {
+	if offset < 0 || offset > f.limit || int64(len(b)) > f.limit-offset {
+		return 0, fmt.Errorf("artifact size limit")
+	}
+	return f.File.WriteAt(b, offset)
+}
+
+func (f *limitedFile) Truncate(size int64) error {
+	if size < 0 || size > f.limit {
+		return fmt.Errorf("artifact size limit")
+	}
+	if err := f.File.Truncate(size); err != nil {
+		return err
+	}
+	if size == 0 {
+		f.written = 0
+		_, err := f.File.Seek(0, io.SeekStart)
+		return err
+	}
+	return nil
+}
+
+func (f *limitedFile) Close() error { return f.File.Close() }
 func (a *ExecutionAPI) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 	rec, ok := a.helper(w, r)
 	if !ok {
@@ -274,7 +302,15 @@ func (a *ExecutionAPI) downloadArtifact(w http.ResponseWriter, r *http.Request) 
 	}
 	defer os.Remove(file.Name())
 	defer file.Close()
-	state := runtime.transfers.DownloadArtifact(*dependency, &limitedFile{File: file, left: runtime.maxTransfer})
+	var directDownload *bool
+	if !upstream.ArtifactDirectDownload(job, upstream.Workspace(rec.Executor, rec.ID), rec.Executor) || r.URL.Query().Get("direct_download") == "false" {
+		direct := false
+		directDownload = &direct
+	} else if r.URL.Query().Get("direct_download") == "true" {
+		direct := true
+		directDownload = &direct
+	}
+	state := runtime.transfers.DownloadArtifact(*dependency, &limitedFile{File: file, limit: runtime.maxTransfer}, directDownload)
 	if state == common.DownloadNotFound {
 		http.Error(w, "Dependency artifact not found", http.StatusNotFound)
 		return

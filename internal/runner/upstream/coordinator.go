@@ -68,6 +68,7 @@ func NewForExecutor(baseURL, token, systemID, apiToken, executor string) *Coordi
 				f.UploadMultipleArtifacts = true
 				f.UploadRawArtifacts = true
 				f.ArtifactsExclude = true
+				f.MultiBuildSteps = true
 				f.Refspecs = true
 				f.Masking = true
 				f.RawVariables = true
@@ -75,8 +76,10 @@ func NewForExecutor(baseURL, token, systemID, apiToken, executor string) *Coordi
 				f.Services = executor == "docker"
 				f.ServiceVariables = executor == "docker"
 				f.ServiceMultipleAliases = executor == "docker"
+				f.ImageExecutorOpts = executor == "docker"
+				f.ServiceExecutorOpts = executor == "docker"
 				f.ReturnExitCode = true
-				f.JobInputs = false
+				f.JobInputs = true
 				f.CancelGracefully = false
 				f.TraceReset = false
 			}}

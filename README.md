@@ -58,13 +58,40 @@ build-windows:
 
 Set `FOREMAN_RUNNER` in a job to override the default label within the selected profile's platform and allowlist. Shell profiles reject `image` and Docker services. Use a separate runner registration per profile. An empty project allowlist delegates scope to GitLab's registration; a nonempty list restricts it further. Use the `runners` examples in config.example.yaml and keep the base64-encoded 32-byte payload encryption key stable.
 
-Create a GitHub App installed on the repository associated with the software project, with Actions read/write permissions. Configure the App ID, installation ID, private key path, repository name and numeric ID, workflow ref and OIDC audience. Install `workflows/execute.yml` at `.github/workflows/execute.yml` in that repository. The public Foreman URL and audience are provided by the server during workflow dispatch. GitHub installation and GitLab runner tokens stay on Foreman. Enable profiles only after setup, and run `foreman-ctl verify-runner`.
+Create a GitHub App installed on the repository associated with the software project, with Actions read/write permissions. Configure the App ID, installation ID, private key path, repository name and numeric ID, workflow ref and OIDC audience. Install `.github/workflows/execute.yml` in that repository. The public Foreman URL and audience are provided by the server during workflow dispatch. GitHub installation and GitLab runner tokens stay on Foreman. Enable profiles only after setup, and run `foreman-ctl verify-runner`.
 
 Use a GitLab API token scoped to the target project or group for job reconciliation. GitHub Actions use must comply with the [GitHub Actions terms](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features).
 
-The execution workflow uses the pinned official GitLab Runner helper v19.7.0 for archive formats and dependency extraction. Artifact and report uploads are forwarded to GitLab with the coordinator's job token. Live traces preserve complete lines and UTF-8 characters across transfer boundaries, mask secrets before forwarding output, and stream unusually long lines in bounded segments. All executor workflows emit GitLab-compatible timed sections and job outcomes. Foreman also reports orchestration failures and execution deadlines directly to the coordinator. The central cache uses project- and protected-ref-scoped keys, fallback keys and configured storage limits. Linux services share a dedicated Docker network, aliases and the job workspace. The build image pull overlaps cache/dependency restoration, and service health checks run concurrently. Docker jobs use the configured image user and prepare writable checkout and temporary directories before execution. Cache compression supports zip, zipzstd and tarzstd plus compression levels. A Docker profile can opt in to privileged services using `allowed_privileged_services` image patterns (for example `docker:*-dind-rootless`); privileged services are disabled by default and should be limited to runner registrations for trusted jobs. The build container remains unprivileged and has no host Docker socket. The application credentials remain outside the user container. GitLab evaluates Pages jobs and publishes their uploaded public-directory artifacts.
+The execution workflow uses the pinned official GitLab Runner helper v19.7.0 for archive formats and dependency extraction. Artifact and report uploads are forwarded to GitLab with the coordinator's job token. Live traces preserve complete lines and UTF-8 characters across transfer boundaries, mask secrets before forwarding output, and stream unusually long lines in bounded segments. All executor workflows emit GitLab-compatible timed sections and job outcomes. Each job trace includes a direct GitHub Actions workflow run URL. Foreman also reports orchestration failures and execution deadlines directly to the coordinator. The central cache uses project- and protected-ref-scoped keys, fallback keys and configured storage limits. Linux services share a dedicated Docker network, aliases and the job workspace. The build image pull overlaps cache/dependency restoration, and service health checks run concurrently. Docker jobs use the configured image user and prepare writable checkout and temporary directories before execution. Cache compression supports zip, zipzstd and tarzstd plus compression levels. A Docker profile can opt in to privileged services using `allowed_privileged_services` image patterns (for example `docker:*-dind-rootless`); privileged services are disabled by default and should be limited to runner registrations for trusted jobs. The build container remains unprivileged and has no host Docker socket. The application credentials remain outside the user container. GitLab evaluates Pages jobs and publishes their uploaded public-directory artifacts.
 
-The current executor supports normal and recursive Git submodule checkout, submodule depth and paths, same-instance HTTPS rewrites, checkout suppression and Git LFS smudge control. Job inputs, native steps, external secrets, source hooks, arbitrary Git fetch/clone/submodule flags and unsupported executor options are rejected. The single-CPU ubuntu-slim runner is unsupported. Windows and macOS paths require hosted-runner validation before production use.
+### GitLab CI/CD compatibility
+
+GitLab evaluates pipeline-level keywords, including `workflow`, `rules`, `include`, `extends`, `stages`, `needs`, `parallel`, `trigger`, `retry`, `allow_failure`, `environment`, `resource_group`, and pipeline inputs. Foreman executes the job returned by the coordinator.
+
+| Executor feature | Current support |
+| --- | --- |
+| `script`, `before_script`, `after_script`, variables | Bash and PowerShell through upstream shell generation. Includes file variables, `AFTER_SCRIPT_IGNORE_ERRORS`, `RUNNER_SCRIPT_TIMEOUT`, and `RUNNER_AFTER_SCRIPT_TIMEOUT`. Docker stage timeouts use the build image's `timeout` utility; images without it require that utility for explicit stage timeouts. |
+| Job `inputs` | Upstream typed interpolation for scripts, images, services, cache and artifacts before job persistence. Interpolation of sensitive inputs is unsupported upstream. |
+| `run` | GitLab Functions through the official Step Runner v0.46.0 compatibility CLI, installed with pinned checksums. Native gRPC execution is pending. The compatibility CLI exposes only the upstream-supported environment and job-variable prefixes to expressions. |
+| `image:docker`, `services:docker` | Platform and user overrides, entrypoints, service commands, aliases and pull policies. Non-native image architectures require emulation on the selected hosted runner. Shell profiles reject container options. |
+| Service health and debug logs | `HEALTHCHECK_TCP_PORT`, exposed TCP ports, and `CI_DEBUG_SERVICES`. |
+| `artifacts`, `cache`, `dependencies`, `pages` | Official helper archives, report uploads, dependency downloads (including `ARTIFACT_DIRECT_DOWNLOAD` and `ARTIFACT_DOWNLOAD_ATTEMPTS`), cache policies and fallback keys. Cache storage is always isolated by project and protected-ref status. |
+| Git checkout | SHA-1 and SHA-256 repositories, fetch/clone/empty/none strategies, checkout suppression, shallow history, LFS smudge and pull include/exclude flags, normal/recursive submodules, submodule paths and HTTPS rewrites. |
+| Native clone | `FF_USE_GIT_NATIVE_CLONE` with Git 2.49+; older Git uses init/fetch. |
+| Git extra flags | Supported fetch, clone and submodule flags cover tags, pruning, verbosity, depth and parallelism, plus remote submodule checkout. Host paths, arbitrary remotes, transport executables and Git configuration injection are rejected. |
+| Trace resilience | Output is truncated at 64 MiB with a warning and final job footer. The worker can report the final job result even when trace delivery fails. |
+| Remaining executor features | See the compatibility inventory below. |
+
+Remaining compatibility work, checked against the [GitLab YAML reference](https://docs.gitlab.com/ci/yaml/), [runner variables](https://docs.gitlab.com/ci/runners/configure_runners/) and [advanced runner configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/):
+
+- Private registry `DOCKER_AUTH_CONFIG` authentication and credential helpers beyond coordinator-provided credentials.
+- External `secrets` providers (Vault, AWS, Azure, Google Cloud and GitLab Secrets Manager), source `hooks:pre_get_sources_script`, native step gRPC execution, and runtime environment suspension.
+- Graceful cancellation including canceled-job `after_script`, interactive web terminals and `CI_DEBUG_TRACE` with safe masking.
+- Custom `GIT_CLONE_PATH`, arbitrary Git flags, persistent worktree and cleanup semantics. Fresh hosted workspaces cannot reuse previous checkouts.
+- `GET_SOURCES_ATTEMPTS`, `RESTORE_CACHE_ATTEMPTS`, `EXECUTOR_JOB_SECTION_ATTEMPTS`, `CACHE_REQUEST_TIMEOUT`, transfer progress intervals, provider-backed distributed caching and parallel artifact/cache transfers.
+- Kubernetes and non-Linux Docker executor options are outside the configured executor set. Hosted runner capacity and runtime limits also apply.
+
+The single-CPU ubuntu-slim runner is unsupported. Windows and macOS paths require hosted-runner validation before production use.
 
 ## Foreman self-CI
 
@@ -78,4 +105,18 @@ Signed-in GitLab users can review the agreement and affirm their signature in th
 
 ## Licensing
 
-The Foreman 3 license decision is pending. Foreman 2's license and implementation are preserved in its archive.
+    Copyright (C) 2026 Project Tick.
+    All Rights Reserved.
+
+	Unless explicitly acquired and licensed from Licensor under another
+	license, the contents of this file are subject to the Reciprocal Public
+	License ("RPL") Version 1.5, or subsequent versions as allowed by the RPL,
+	and You may not copy or use this file in either source code or executable
+	form, except in compliance with the terms and conditions of the RPL.
+
+	All software distributed under the RPL is provided strictly on an "AS
+	IS" basis, WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESS OR IMPLIED, AND
+	LICENSOR HEREBY DISCLAIMS ALL SUCH WARRANTIES, INCLUDING WITHOUT
+	LIMITATION, ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+	PURPOSE, QUIET ENJOYMENT, OR NON-INFRINGEMENT. See the RPL for specific
+	language governing rights and limitations under the RPL.

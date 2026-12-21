@@ -975,17 +975,19 @@ func (q *Queries) RecordOIDCNonce(ctx context.Context, arg RecordOIDCNonceParams
 }
 
 const requestExecutionFinish = `-- name: RequestExecutionFinish :execrows
-UPDATE executions SET state = 'finishing', exit_code = $2, updated_at = now()
-WHERE id = $1 AND state = 'running' AND trace_finalized
+UPDATE executions SET state = 'finishing', exit_code = $2, failure_reason = $3, updated_at = now()
+WHERE id = $1 AND state = 'running' AND (trace_finalized OR $4::boolean) AND failure_reason = ''
 `
 
 type RequestExecutionFinishParams struct {
-	ID       string      `json:"id"`
-	ExitCode pgtype.Int4 `json:"exit_code"`
+	ID              string      `json:"id"`
+	ExitCode        pgtype.Int4 `json:"exit_code"`
+	FailureReason   string      `json:"failure_reason"`
+	TraceIncomplete bool        `json:"trace_incomplete"`
 }
 
 func (q *Queries) RequestExecutionFinish(ctx context.Context, arg RequestExecutionFinishParams) (int64, error) {
-	result, err := q.db.Exec(ctx, requestExecutionFinish, arg.ID, arg.ExitCode)
+	result, err := q.db.Exec(ctx, requestExecutionFinish, arg.ID, arg.ExitCode, arg.FailureReason, arg.TraceIncomplete)
 	if err != nil {
 		return 0, err
 	}

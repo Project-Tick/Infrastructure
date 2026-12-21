@@ -18,12 +18,39 @@ package execution
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 )
+
+// TraceOutputLimit bounds the stored job log while allowing execution, artifact
+// transfers, and the final status message to finish normally.
+const TraceOutputLimit int64 = 64 << 20
+
+// LimitTrace applies the limit after masking. The one-time truncation message
+// advances the persisted output offset beyond the limit, including if the
+// boundary is adjusted by a few bytes to preserve a UTF-8 character.
+func LimitTrace(masked []byte, offset, limit int64, final bool) []byte {
+	if final {
+		return masked
+	}
+	if offset > limit || len(masked) == 0 {
+		return nil
+	}
+	remaining := limit - offset
+	if int64(len(masked)) <= remaining {
+		return masked
+	}
+	end := int(remaining)
+	for skipped := 0; end > 0 && skipped < utf8.UTFMax-1 && !utf8.RuneStart(masked[end]); skipped++ {
+		end--
+	}
+	message := fmt.Sprintf("\n\x1b[33;1mJob's log exceeded limit of %d bytes.\nJob execution will continue, but further output will be truncated.\x1b[0m\n", limit)
+	return append(masked[:end], message...)
+}
 
 func MaskedValues(job *spec.Job) []string {
 	values := append(job.Variables.Masked(), job.Variables.Expand().Masked()...)

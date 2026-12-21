@@ -51,8 +51,8 @@ func NewPayloadCipher(encodedKey string) (*PayloadCipher, error) {
 
 type storedPayload struct {
 	*spec.Job
-	// The upstream Inputs type contains an evaluator and has no JSON
-	// marshaler. Jobs with inputs are rejected before execution.
+	// The upstream evaluator has no JSON marshaler. Inputs are resolved by
+	// the manager before persistence, so only the expanded job is stored.
 	Inputs      []spec.JobInput `json:"inputs"`
 	Run         string          `json:"run,omitempty"`
 	ScopedToken string          `json:"manager_scoped_token"`

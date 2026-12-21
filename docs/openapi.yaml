@@ -150,6 +150,8 @@ paths:
               required: [exit_code]
               properties:
                 exit_code: {type: integer, minimum: 0, maximum: 255}
+                failure_reason: {type: string, enum: ["", job_execution_timeout], description: Optional timeout classification for a nonzero exit code}
+                trace_incomplete: {type: boolean, description: Allows reporting the result after trace delivery retries are exhausted}
       responses:
         "202": {description: Completion queued}
         "409": {description: Final trace flush required}

@@ -29,6 +29,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,10 +49,12 @@ import (
 )
 
 type fakeCoordinator struct {
-	mu    sync.Mutex
-	job   *spec.Job
-	trace []byte
-	final common.JobState
+	mu     sync.Mutex
+	job    *spec.Job
+	trace  []byte
+	final  common.JobState
+	reason spec.JobFailureReason
+	output common.JobTraceOutput
 }
 
 func (f *fakeCoordinator) UploadArtifact(job *spec.Job, plan upstream.ArtifactPlan, name, file string) (common.UploadState, error) {
@@ -64,7 +67,7 @@ func (f *fakeCoordinator) UploadArtifact(job *spec.Job, plan upstream.ArtifactPl
 	}
 	return common.UploadSucceeded, nil
 }
-func (f *fakeCoordinator) DownloadArtifact(dep spec.Dependency, dest io.WriteCloser) common.DownloadState {
+func (f *fakeCoordinator) DownloadArtifact(dep spec.Dependency, dest io.WriteCloser, _ *bool) common.DownloadState {
 	if dep.ID != 41 || dep.Token != "dependency-token" {
 		return common.DownloadForbidden
 	}
@@ -88,10 +91,12 @@ func (f *fakeCoordinator) Request(context.Context) (*spec.Job, error) {
 func (f *fakeCoordinator) Update(*spec.Job, common.JobState, spec.JobFailureReason, int) common.UpdateJobResult {
 	return common.UpdateJobResult{State: common.UpdateSucceeded}
 }
-func (f *fakeCoordinator) Finish(_ *spec.Job, state common.JobState, _ spec.JobFailureReason, _ int, _ common.JobTraceOutput) common.UpdateJobResult {
+func (f *fakeCoordinator) Finish(_ *spec.Job, state common.JobState, reason spec.JobFailureReason, _ int, output common.JobTraceOutput) common.UpdateJobResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.final = state
+	f.reason = reason
+	f.output = output
 	return common.UpdateJobResult{State: common.UpdateSucceeded}
 }
 func (f *fakeCoordinator) PatchTrace(_ *spec.Job, body []byte, offset int) common.PatchTraceResult {
@@ -104,21 +109,23 @@ func (f *fakeCoordinator) PatchTrace(_ *spec.Job, body []byte, offset int) commo
 	return common.PatchTraceResult{State: common.PatchSucceeded, SentOffset: len(f.trace)}
 }
 
-type fakeDispatcher struct{}
+type fakeDispatcher struct{ nextRun atomic.Int64 }
 
-func (fakeDispatcher) Dispatch(context.Context, string, string, string) (int64, error) {
-	return 77, nil
+func (f *fakeDispatcher) Dispatch(context.Context, string, string, string) (int64, error) {
+	return f.nextRun.Add(1), nil
 }
-func (fakeDispatcher) FindRun(context.Context, string, time.Time) (int64, error) { return 77, nil }
-func (fakeDispatcher) Run(context.Context, int64) (github.Run, error) {
-	return github.Run{ID: 77, Status: "in_progress"}, nil
+func (f *fakeDispatcher) FindRun(context.Context, string, time.Time) (int64, error) {
+	return f.nextRun.Load(), nil
 }
-func (fakeDispatcher) Cancel(context.Context, int64) error { return nil }
+func (*fakeDispatcher) Run(_ context.Context, id int64) (github.Run, error) {
+	return github.Run{ID: id, Status: "in_progress"}, nil
+}
+func (*fakeDispatcher) Cancel(context.Context, int64) error { return nil }
 
 type fakeOIDC struct{}
 
 func (fakeOIDC) Verify(_ context.Context, raw string, id int64) (string, error) {
-	if id != 77 {
+	if id != 77 && id != 78 && id != 79 {
 		panic("incorrect workflow run binding")
 	}
 	return raw, nil
@@ -167,10 +174,15 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 		Services:     spec.Services{{Name: "postgres:16-alpine", Alias: "postgres"}},
 
 		Variables: spec.Variables{{Key: "SECRET", Value: "secret-value", Masked: true}},
-		Steps:     spec.Steps{{Name: spec.StepNameScript, Script: []string{"echo hello"}}},
+		Steps:     spec.Steps{{Name: spec.StepNameScript, Script: []string{"echo ${{ job.inputs.greeting }}"}}},
 	}}
+	if err := json.Unmarshal([]byte(`[{"key":"greeting","value":{"type":"string","content":"hello"}}]`), &coord.job.Inputs); err != nil {
+		t.Fatal(err)
+	}
+	dispatcher := &fakeDispatcher{}
+	dispatcher.nextRun.Store(76)
 	start := func() *manager.Manager {
-		m, err := manager.New(pool, cfg, coord, fakeDispatcher{})
+		m, err := manager.New(pool, cfg, coord, dispatcher)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -342,6 +354,7 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline = time.Now().Add(15 * time.Second)
+	completed = false
 	for time.Now().Before(deadline) {
 		rows, err := q.ListExecutionSummaries(ctx)
 		if err != nil {
@@ -356,13 +369,105 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			coord.mu.Lock()
-			defer coord.mu.Unlock()
-			if coord.final != common.Failed || !strings.Contains(string(coord.trace), "Job failed (system failure): runner label not allowed") || !row.TraceFinalized || row.TraceOffset != int64(len(coord.trace)) || row.TraceCrc != int64(crc32.ChecksumIEEE(coord.trace)) {
+			matched := coord.final == common.Failed && strings.Contains(string(coord.trace), "Job failed (system failure): runner label not allowed") && row.TraceFinalized && row.TraceOffset == int64(len(coord.trace)) && row.TraceCrc == int64(crc32.ChecksumIEEE(coord.trace))
+			coord.mu.Unlock()
+			if !matched {
 				t.Fatal("GitLab system failure trace mismatch")
+			}
+			completed = true
+			break
+		}
+		if completed {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !completed {
+		t.Fatal("rejected execution did not finish")
+	}
+
+	coord.mu.Lock()
+	coord.trace = nil
+	coord.final = ""
+	coord.reason = ""
+	coord.job = &spec.Job{
+		ID: 44, Token: "job-token", JobInfo: spec.JobInfo{ProjectID: 9, PipelineID: 10, Name: "stage timeout"},
+		GitInfo:    spec.GitInfo{RepoURL: "https://gitlab.example.test/pt/project.git", Sha: strings.Repeat("a", 40)},
+		RunnerInfo: spec.RunnerInfo{Timeout: 120}, Steps: spec.Steps{{Name: spec.StepNameScript, Script: []string{"sleep 60"}}},
+	}
+	coord.mu.Unlock()
+	if err := m.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec = waitFor("dispatched")
+	if err := json.Unmarshal(call("POST", "/auth", "oidc-jti-timeout", nil, nil, 200), &auth); err != nil {
+		t.Fatal(err)
+	}
+	call("PATCH", "/trace", auth.Token, []byte("Job failed: script timeout\n"), map[string]string{"X-Foreman-Offset": "0", "X-Foreman-Final": "true"}, 200)
+	call("POST", "/finish", auth.Token, []byte(`{"exit_code":0,"failure_reason":"job_execution_timeout"}`), nil, 400)
+	result := []byte(`{"exit_code":124,"failure_reason":"job_execution_timeout"}`)
+	call("POST", "/finish", auth.Token, result, nil, 202)
+	call("POST", "/finish", auth.Token, result, nil, 202)
+	completed = false
+	deadline = time.Now().Add(35 * time.Second)
+	for time.Now().Before(deadline) {
+		row, err := q.GetExecution(ctx, rec.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.State == "failed" {
+			coord.mu.Lock()
+			matched := coord.final == common.Failed && coord.reason == common.JobExecutionTimeout && row.FailureReason == string(common.JobExecutionTimeout)
+			coord.mu.Unlock()
+			if !matched {
+				t.Fatal("GitLab did not receive the stage timeout failure reason")
+			}
+			completed = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if !completed {
+		t.Fatal("timed-out execution did not finish")
+	}
+
+	coord.mu.Lock()
+	coord.trace = nil
+	coord.final = ""
+	coord.reason = ""
+	coord.job = &spec.Job{
+		ID: 45, Token: "job-token", JobInfo: spec.JobInfo{ProjectID: 9, PipelineID: 10, Name: "incomplete trace"},
+		GitInfo:    spec.GitInfo{RepoURL: "https://gitlab.example.test/pt/project.git", Sha: strings.Repeat("a", 40)},
+		RunnerInfo: spec.RunnerInfo{Timeout: 120}, Steps: spec.Steps{{Name: spec.StepNameScript, Script: []string{"true"}}},
+	}
+	coord.mu.Unlock()
+	if err := m.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec = waitFor("dispatched")
+	if err := json.Unmarshal(call("POST", "/auth", "oidc-jti-incomplete", nil, nil, 200), &auth); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", "/finish", auth.Token, []byte(`{"exit_code":0}`), nil, 409)
+	result = []byte(`{"exit_code":0,"trace_incomplete":true}`)
+	call("POST", "/finish", auth.Token, result, nil, 202)
+	deadline = time.Now().Add(35 * time.Second)
+	for time.Now().Before(deadline) {
+		row, err := q.GetExecution(ctx, rec.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.State == "succeeded" {
+			coord.mu.Lock()
+			matched := coord.final == common.Success && !row.TraceFinalized && coord.output.Checksum == "" && coord.output.Bytesize == 0
+			coord.mu.Unlock()
+			if !matched {
+				t.Fatal("incomplete trace prevented correct final status")
 			}
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatal("rejected execution did not finish")
+	t.Fatal("execution with incomplete trace did not finish")
 }

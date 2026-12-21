@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
@@ -34,34 +35,179 @@ import (
 var variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var imageName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,511}$`)
 var commitSHA = regexp.MustCompile(`^([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$`)
+var dockerUser = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?$`)
+var dockerPlatform = regexp.MustCompile(`^(?:linux/)?(?:amd64|x86_64|arm64|aarch64|386|i386|arm|ppc64|ppc64le|s390x|riscv64|mips64|mips64le|loong64)(?:/[a-z0-9][a-z0-9_.-]*)?$`)
 
 type JobConfig struct {
-	Workspace           string             `json:"workspace"`
-	Executor            string             `json:"executor"`
-	Entrypoint          []string           `json:"entrypoint"`
-	PullPolicies        []string           `json:"pull_policies"`
-	Image               string             `json:"image"`
-	Repository          string             `json:"repository"`
-	SHA                 string             `json:"sha"`
-	JobToken            string             `json:"job_token"`
-	GitStrategy         string             `json:"git_strategy"`
-	Checkout            bool               `json:"checkout"`
-	GitLabOrigin        string             `json:"gitlab_origin"`
-	GitLabHost          string             `json:"gitlab_host"`
-	SubmoduleStrategy   string             `json:"submodule_strategy"`
-	SubmoduleDepth      int                `json:"submodule_depth"`
-	SubmodulePaths      []string           `json:"submodule_paths"`
-	SubmoduleForceHTTPS bool               `json:"submodule_force_https"`
-	LFSSkipSmudge       bool               `json:"lfs_skip_smudge"`
-	Depth               int                `json:"depth"`
-	Refspecs            []string           `json:"refspecs"`
-	Timeout             int                `json:"timeout"`
-	JobID               int64              `json:"job_id"`
-	Artifacts           []ArtifactPlan     `json:"artifacts"`
-	Dependencies        []DependencyPlan   `json:"dependencies"`
-	Caches              []CachePlan        `json:"caches"`
-	Services            []ServicePlan      `json:"services"`
-	Credentials         []spec.Credentials `json:"credentials"`
+	Workspace                string             `json:"workspace"`
+	Executor                 string             `json:"executor"`
+	Entrypoint               []string           `json:"entrypoint"`
+	PullPolicies             []string           `json:"pull_policies"`
+	Image                    string             `json:"image"`
+	ImagePlatform            string             `json:"image_platform"`
+	ImageUser                string             `json:"image_user"`
+	Repository               string             `json:"repository"`
+	ObjectFormat             string             `json:"object_format"`
+	SHA                      string             `json:"sha"`
+	JobToken                 string             `json:"job_token"`
+	GitStrategy              string             `json:"git_strategy"`
+	NativeClone              bool               `json:"native_clone"`
+	CloneFlags               []string           `json:"clone_flags"`
+	Checkout                 bool               `json:"checkout"`
+	GitLabOrigin             string             `json:"gitlab_origin"`
+	GitLabHost               string             `json:"gitlab_host"`
+	SubmoduleStrategy        string             `json:"submodule_strategy"`
+	SubmoduleDepth           int                `json:"submodule_depth"`
+	SubmodulePaths           []string           `json:"submodule_paths"`
+	SubmoduleForceHTTPS      bool               `json:"submodule_force_https"`
+	SubmoduleFlags           []string           `json:"submodule_flags"`
+	FetchFlags               []string           `json:"fetch_flags"`
+	LFSSkipSmudge            bool               `json:"lfs_skip_smudge"`
+	LFSPullFlags             []string           `json:"lfs_pull_flags"`
+	Depth                    int                `json:"depth"`
+	Refspecs                 []string           `json:"refspecs"`
+	Timeout                  int                `json:"timeout"`
+	ScriptTimeout            int                `json:"script_timeout"`
+	AfterScriptTimeout       int                `json:"after_script_timeout"`
+	AfterTimeoutExplicit     bool               `json:"after_timeout_explicit"`
+	AfterScriptIgnoreErrors  bool               `json:"after_script_ignore_errors"`
+	DebugServices            bool               `json:"debug_services"`
+	UseStepRunner            bool               `json:"use_step_runner"`
+	JobID                    int64              `json:"job_id"`
+	Artifacts                []ArtifactPlan     `json:"artifacts"`
+	ArtifactDirectDownload   bool               `json:"artifact_direct_download"`
+	ArtifactDownloadAttempts int                `json:"artifact_download_attempts"`
+	Dependencies             []DependencyPlan   `json:"dependencies"`
+	Caches                   []CachePlan        `json:"caches"`
+	Services                 []ServicePlan      `json:"services"`
+	Credentials              []spec.Credentials `json:"credentials"`
+}
+
+// Resolve job inputs once before validating and persisting the job, so
+// scripts, images, cache keys and artifacts use the same configuration.
+func ExpandJobInputs(job *spec.Job) error {
+	if job.Inputs.Len() == 0 {
+		return nil
+	}
+	if err := spec.ExpandInputs(&job.Inputs, job); err != nil {
+		return fmt.Errorf("job_input_interpolation_failed")
+	}
+	job.Inputs = spec.Inputs{}
+	return nil
+}
+
+// Use GitLab's official compatibility mode for run: jobs. The worker
+// installs the matching upstream step-runner binary inside the build's
+// isolation boundary, while GitLab owns the job definition.
+func PrepareJob(job *spec.Job) error {
+	if err := ExpandJobInputs(job); err != nil {
+		return err
+	}
+	if len(job.Run) > 0 {
+		if err := job.ValidateStepsJobRequest(false); err != nil {
+			return fmt.Errorf("invalid_run_steps")
+		}
+	}
+	return nil
+}
+
+func dockerOptions(image spec.Image, vars spec.Variables) (platform, user string, err error) {
+	if image.UnsupportedOptions() != nil || image.ExecutorOptions.Kubernetes.User != "" {
+		return "", "", fmt.Errorf("unsupported_image_options")
+	}
+	options := image.ExecutorOptions.Docker.Expand(vars)
+	platform, user = options.Platform, string(options.User)
+	if platform != "" && !dockerPlatform.MatchString(platform) {
+		return "", "", fmt.Errorf("invalid_image_platform")
+	}
+	if platform != "" {
+		architecture, variant, hasVariant := strings.Cut(strings.TrimPrefix(platform, "linux/"), "/")
+		switch architecture {
+		case "x86_64":
+			architecture = "amd64"
+		case "aarch64":
+			architecture = "arm64"
+		case "i386":
+			architecture = "386"
+		}
+		platform = "linux/" + architecture
+		if hasVariant {
+			platform += "/" + variant
+		}
+	}
+	if user != "" && !dockerUser.MatchString(user) {
+		return "", "", fmt.Errorf("invalid_image_user")
+	}
+	return platform, user, nil
+}
+
+// Source preparation runs in the trusted controller. Accept fetch and
+// checkout options which cannot read arbitrary host paths or inject commands.
+func safeGitFlags(raw string, defaults, switches, numeric []string) ([]string, error) {
+	if raw == "" {
+		return defaults, nil
+	}
+	if raw == "none" {
+		return []string{}, nil
+	}
+	flags := strings.Fields(raw)
+	for i := 0; i < len(flags); i++ {
+		flag := flags[i]
+		if slices.Contains(switches, flag) {
+			continue
+		}
+		name, value, hasValue := strings.Cut(flag, "=")
+		if !slices.Contains(numeric, name) {
+			return nil, fmt.Errorf("unsupported_git_option")
+		}
+		if !hasValue && i+1 < len(flags) {
+			i++
+			value = flags[i]
+		}
+		if number, err := strconv.Atoi(value); err != nil || number < 1 {
+			return nil, fmt.Errorf("invalid_git_option_value")
+		}
+	}
+	return flags, nil
+}
+
+// Git LFS pull accepts repository-relative include/exclude patterns. Other
+// options and alternate remotes must not reach the controller's Git client.
+func safeLFSPullFlags(raw string) ([]string, error) {
+	if raw == "" || raw == "none" {
+		return []string{}, nil
+	}
+	flags := strings.Fields(raw)
+	for i := 0; i < len(flags); i++ {
+		name, value, hasValue := strings.Cut(flags[i], "=")
+		if name != "--include" && name != "--exclude" && name != "-I" && name != "-X" {
+			return nil, fmt.Errorf("unsupported_lfs_pull_option")
+		}
+		if !hasValue {
+			if i+1 >= len(flags) || strings.HasPrefix(flags[i+1], "-") {
+				return nil, fmt.Errorf("invalid_lfs_pull_option")
+			}
+			i++
+			value = flags[i]
+		}
+		if strings.ContainsAny(value, "\x00\r\n") {
+			return nil, fmt.Errorf("invalid_lfs_pull_option")
+		}
+	}
+	return flags, nil
+}
+
+func stageTimeout(raw string, fallback time.Duration, jobTimeout int) (seconds int, explicit bool) {
+	duration, err := time.ParseDuration(raw)
+	if err != nil || duration <= 0 {
+		duration = fallback
+	} else {
+		explicit = true
+	}
+	duration = min(duration, time.Duration(jobTimeout)*time.Second)
+	// The worker timers operate in whole seconds. Round positive durations
+	// up so a fractional second never disables an explicitly requested limit.
+	return int((duration + time.Second - 1) / time.Second), explicit
 }
 
 // Workspace is the absolute build directory used by the remote executor.
@@ -101,8 +247,20 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 		return JobConfig{}, fmt.Errorf("shell_executor_does_not_accept_images_or_services")
 	}
 	workspace := Workspace(executor, id)
-	if job.Inputs.Len() > 0 || len(job.Run) > 0 || len(job.Secrets) > 0 || len(job.Hooks) > 0 {
-		return JobConfig{}, fmt.Errorf("unsupported_job_features")
+	if job.Inputs.Len() > 0 {
+		return JobConfig{}, fmt.Errorf("unresolved_job_inputs")
+	}
+	if len(job.Secrets) > 0 {
+		return JobConfig{}, fmt.Errorf("unsupported_external_secrets")
+	}
+	if len(job.Hooks) > 0 {
+		return JobConfig{}, fmt.Errorf("unsupported_source_hooks")
+	}
+	if len(job.Run) > 0 && (len(job.Steps) != 1 || job.Steps[0].Name != spec.StepNameScript || !slices.Equal(job.Steps[0].Script, spec.StepScript{"step-runner ci"}) || job.Variables.Value("STEPS") == "") {
+		return JobConfig{}, fmt.Errorf("unprepared_run_steps")
+	}
+	if job.SuspendOptions.SuspendOnSuccess || job.SuspendOptions.SuspendOnFailure || job.SuspendOptions.RuntimeEnvironmentKey != "" {
+		return JobConfig{}, fmt.Errorf("unsupported_runtime_environment_suspension")
 	}
 	if len(job.Image.Command) > 0 || job.UnsupportedOptions() != nil {
 		return JobConfig{}, fmt.Errorf("unsupported_image_options")
@@ -118,8 +276,15 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 		}
 	}
 	vars := job.Variables.Expand()
-	if vars.Value("GIT_FETCH_EXTRA_FLAGS") != "" || vars.Value("GIT_CLONE_EXTRA_FLAGS") != "" {
-		return JobConfig{}, fmt.Errorf("unsupported_git_options")
+	fetchFlags, err := safeGitFlags(vars.Value("GIT_FETCH_EXTRA_FLAGS"), []string{"--prune", "--quiet"},
+		[]string{"--prune", "--no-prune", "--prune-tags", "--no-prune-tags", "--quiet", "-q", "--verbose", "-v", "--progress", "--no-progress", "--tags", "--no-tags", "--force", "-f", "--no-force", "--atomic", "--no-recurse-submodules", "--unshallow"},
+		[]string{"--depth", "--deepen", "--jobs", "-j"})
+	if err != nil {
+		return JobConfig{}, err
+	}
+	lfsFlags, err := safeLFSPullFlags(vars.Value("GIT_LFS_PULL_FLAGS"))
+	if err != nil {
+		return JobConfig{}, err
 	}
 	submoduleStrategy := vars.Value("GIT_SUBMODULE_STRATEGY")
 	switch submoduleStrategy {
@@ -131,8 +296,11 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 	}
 	// The hosted controller performs source preparation. Restrict extra
 	// Git arguments to functionality that cannot execute arbitrary host commands.
-	if vars.Value("GIT_SUBMODULE_UPDATE_FLAGS") != "" && vars.Value("GIT_SUBMODULE_UPDATE_FLAGS") != "none" {
-		return JobConfig{}, fmt.Errorf("unsupported_submodule_update_flags")
+	submoduleFlags, err := safeGitFlags(vars.Value("GIT_SUBMODULE_UPDATE_FLAGS"), []string{},
+		[]string{"--remote", "--force", "-f", "--checkout", "--recursive", "--recommend-shallow", "--no-recommend-shallow", "--single-branch", "--no-single-branch", "--quiet", "-q", "--progress", "--no-fetch"},
+		[]string{"--depth", "--jobs", "-j"})
+	if err != nil {
+		return JobConfig{}, err
 	}
 	submoduleDepth := job.GitInfo.Depth
 	if value := vars.Value("GIT_SUBMODULE_DEPTH"); value != "" {
@@ -159,6 +327,16 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 	default:
 		return JobConfig{}, fmt.Errorf("unsupported_git_strategy")
 	}
+	nativeClone := strategy == "clone" && vars.Bool("FF_USE_GIT_NATIVE_CLONE")
+	cloneFlags := []string{}
+	if nativeClone {
+		cloneFlags, err = safeGitFlags(vars.Value("GIT_CLONE_EXTRA_FLAGS"), []string{},
+			[]string{"--no-tags", "--quiet", "-q", "--verbose", "-v", "--progress", "--no-progress"},
+			[]string{"--depth", "--jobs", "-j"})
+		if err != nil {
+			return JobConfig{}, err
+		}
+	}
 	image := vars.ExpandValue(job.Image.Name)
 	if executor == "docker" && image == "" {
 		image = "ubuntu:24.04"
@@ -166,12 +344,29 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 	if executor == "docker" && !imageName.MatchString(image) {
 		return JobConfig{}, fmt.Errorf("invalid_image")
 	}
+	platform, user, err := dockerOptions(job.Image, jobBuildFor(job, workspace, executor).GetAllVariables())
+	if err != nil {
+		return JobConfig{}, err
+	}
+	if executor != "docker" && (platform != "" || user != "") {
+		return JobConfig{}, fmt.Errorf("shell_executor_does_not_accept_images_or_services")
+	}
 	repo, err := url.Parse(job.GitInfo.RepoURL)
 	base, baseErr := url.Parse(gitlabURL)
 	if err != nil || baseErr != nil || repo.Scheme != base.Scheme || !strings.EqualFold(repo.Host, base.Host) || repo.RawQuery != "" || repo.Fragment != "" || !commitSHA.MatchString(job.GitInfo.Sha) {
 		return JobConfig{}, fmt.Errorf("invalid_job_repository")
 	}
 	repo.User = nil
+	objectFormat := job.GitInfo.RepoObjectFormat
+	if objectFormat == "" {
+		objectFormat = "sha1"
+		if len(job.GitInfo.Sha) == 64 {
+			objectFormat = "sha256"
+		}
+	}
+	if (objectFormat != "sha1" || len(job.GitInfo.Sha) != 40) && (objectFormat != "sha256" || len(job.GitInfo.Sha) != 64) {
+		return JobConfig{}, fmt.Errorf("unsupported_git_object_format")
+	}
 	if strategy == "none" || strategy == "empty" {
 		submoduleStrategy = "none"
 		checkout = false
@@ -187,6 +382,15 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 	}
 	if timeout > 21600 {
 		timeout = 21600
+	}
+	scriptTimeout, _ := stageTimeout(vars.Value("RUNNER_SCRIPT_TIMEOUT"), 0, timeout)
+	afterTimeout, afterTimeoutExplicit := stageTimeout(vars.Value("RUNNER_AFTER_SCRIPT_TIMEOUT"), common.AfterScriptTimeout, timeout)
+	afterScriptIgnoreErrors := true
+	if value := vars.Value("AFTER_SCRIPT_IGNORE_ERRORS"); value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err == nil {
+			afterScriptIgnoreErrors = parsed
+		}
 	}
 	pullPolicies, err := normalizePullPolicies(job.Image.PullPolicies)
 	if err != nil {
@@ -213,7 +417,20 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 			dependencies = append(dependencies, DependencyPlan{ID: dep.ID})
 		}
 	}
-	return JobConfig{Workspace: workspace, Executor: executor, Image: image, Repository: repo.String(), SHA: job.GitInfo.Sha, JobToken: job.Token, GitStrategy: strategy, Checkout: checkout, GitLabOrigin: strings.TrimRight(base.String(), "/"), GitLabHost: base.Hostname(), SubmoduleStrategy: submoduleStrategy, SubmoduleDepth: submoduleDepth, SubmodulePaths: submodulePaths, SubmoduleForceHTTPS: vars.Bool("GIT_SUBMODULE_FORCE_HTTPS"), LFSSkipSmudge: vars.Bool("GIT_LFS_SKIP_SMUDGE"), Depth: job.GitInfo.Depth, Refspecs: job.GitInfo.Refspecs, Timeout: timeout, JobID: job.ID, Artifacts: artifacts, Caches: caches, Services: services, Dependencies: dependencies, Credentials: job.Credentials, Entrypoint: job.Image.Entrypoint, PullPolicies: pullPolicies}, nil
+	settings := jobBuildFor(job, workspace, executor).Settings()
+	return JobConfig{
+		ArtifactDirectDownload: settings.ArtifactDirectDownload, ArtifactDownloadAttempts: settings.ArtifactDownloadAttempts,
+		Workspace: workspace, Executor: executor, Image: image, ImagePlatform: platform, ImageUser: user,
+		Repository: repo.String(), ObjectFormat: objectFormat, SHA: job.GitInfo.Sha, JobToken: job.Token,
+		GitStrategy: strategy, NativeClone: nativeClone, CloneFlags: cloneFlags, Checkout: checkout,
+		GitLabOrigin: strings.TrimRight(base.String(), "/"), GitLabHost: base.Hostname(),
+		SubmoduleStrategy: submoduleStrategy, SubmoduleDepth: submoduleDepth, SubmodulePaths: submodulePaths,
+		SubmoduleForceHTTPS: vars.Bool("GIT_SUBMODULE_FORCE_HTTPS"), SubmoduleFlags: submoduleFlags, FetchFlags: fetchFlags,
+		LFSSkipSmudge: vars.Bool("GIT_LFS_SKIP_SMUDGE"), LFSPullFlags: lfsFlags, Depth: job.GitInfo.Depth, Refspecs: job.GitInfo.Refspecs,
+		Timeout: timeout, ScriptTimeout: scriptTimeout, AfterScriptTimeout: afterTimeout, AfterTimeoutExplicit: afterTimeoutExplicit,
+		AfterScriptIgnoreErrors: afterScriptIgnoreErrors, DebugServices: vars.Bool("CI_DEBUG_SERVICES"), UseStepRunner: len(job.Run) > 0, JobID: job.ID, Artifacts: artifacts, Caches: caches, Services: services,
+		Dependencies: dependencies, Credentials: job.Credentials, Entrypoint: job.Image.Entrypoint, PullPolicies: pullPolicies,
+	}, nil
 }
 
 // AllowPrivilegedServices applies the administrator's explicit image allowlist
@@ -245,6 +462,21 @@ func ScriptForExecutor(ctx context.Context, job *spec.Job, stage common.BuildSta
 	// Do not attach the manager's RunnerConfig, credentials or host environment
 	// to this build. The generated script runs under the isolated build identity.
 	build := jobBuildFor(job, Workspace(executor, id), executor)
+	if len(job.Run) > 0 {
+		if len(build.Steps) != 1 {
+			return "", fmt.Errorf("unprepared_run_steps")
+		}
+		// Invoke the worker-installed binary by absolute path. A job cannot
+		// accidentally select another version through an overridden PATH.
+		command := "/foreman/step-runner ci"
+		if executor == "windows" {
+			command = "& '" + path.Join(path.Dir(Workspace(executor, id)), "scripts", "step-runner.exe") + "' ci"
+		} else if executor != "docker" {
+			command = path.Join(path.Dir(Workspace(executor, id)), "scripts", "step-runner") + " ci"
+		}
+		build.Steps = slices.Clone(build.Steps)
+		build.Steps[0].Script = spec.StepScript{command}
+	}
 	if stage == common.BuildStageAfterScript && status != "" {
 		build.Variables = append(slices.Clone(build.Variables), spec.Variable{Key: "CI_JOB_STATUS", Value: status, Raw: true})
 	}

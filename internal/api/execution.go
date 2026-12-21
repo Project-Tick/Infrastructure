@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"hash/crc32"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -187,7 +188,7 @@ func (a *ExecutionAPI) worker(w http.ResponseWriter, r *http.Request, allowFinis
 		return database.Execution{}, false
 	}
 	rec, err := a.queries.GetWorkerExecution(r.Context(), database.GetWorkerExecutionParams{ID: chi.URLParam(r, "id"), WorkerTokenHash: digest([]byte(token))})
-	if err != nil || rec.FailureReason != "" || (rec.State != "running" && !allowFinishing) {
+	if err != nil || (rec.State == "running" && rec.FailureReason != "") || (rec.State != "running" && !allowFinishing) {
 		http.Error(w, "Unauthorized or execution ended", http.StatusUnauthorized)
 		return database.Execution{}, false
 	}
@@ -275,8 +276,8 @@ func (a *ExecutionAPI) trace(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid trace chunk", http.StatusBadRequest)
 		return
 	}
-	if offset > 64<<20 || int64(len(chunk)) > (64<<20)-offset {
-		http.Error(w, "Trace limit exceeded", http.StatusRequestEntityTooLarge)
+	if offset > math.MaxInt64-int64(len(chunk)) {
+		http.Error(w, "Invalid trace offset", http.StatusBadRequest)
 		return
 	}
 	lock, err := execution.Lock(ctx, a.pool, chi.URLParam(r, "id"))
@@ -317,6 +318,7 @@ func (a *ExecutionAPI) trace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	masked, remainder := execution.MaskChunk(pending, chunk, execution.MaskedValues(job), final)
+	masked = execution.LimitTrace(masked, rec.TraceOffset, execution.TraceOutputLimit, final)
 	end := rec.TraceOffset + int64(len(masked))
 	if len(masked) > 0 {
 		result := runtime.coordinator.PatchTrace(job, masked, int(rec.TraceOffset))
@@ -362,10 +364,16 @@ func (a *ExecutionAPI) finish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		ExitCode *int32 `json:"exit_code"`
+		ExitCode        *int32 `json:"exit_code"`
+		FailureReason   string `json:"failure_reason"`
+		TraceIncomplete bool   `json:"trace_incomplete"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&input); err != nil || input.ExitCode == nil || *input.ExitCode < 0 || *input.ExitCode > 255 {
 		http.Error(w, "Invalid exit code", http.StatusBadRequest)
+		return
+	}
+	if input.FailureReason != "" && (input.FailureReason != string(common.JobExecutionTimeout) || *input.ExitCode == 0) {
+		http.Error(w, "Invalid failure reason", http.StatusBadRequest)
 		return
 	}
 	lock, err := execution.Lock(ctx, a.pool, chi.URLParam(r, "id"))
@@ -378,15 +386,15 @@ func (a *ExecutionAPI) finish(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if rec.State == "finishing" && rec.ExitCode.Valid && rec.ExitCode.Int32 == *input.ExitCode {
+	if rec.State == "finishing" && rec.ExitCode.Valid && rec.ExitCode.Int32 == *input.ExitCode && rec.FailureReason == input.FailureReason && (rec.TraceFinalized || input.TraceIncomplete) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	if !rec.TraceFinalized || rec.State != "running" {
+	if (!rec.TraceFinalized && !input.TraceIncomplete) || rec.State != "running" {
 		http.Error(w, "Execution is not ready to finish", http.StatusConflict)
 		return
 	}
-	n, err := a.queries.RequestExecutionFinish(ctx, database.RequestExecutionFinishParams{ID: rec.ID, ExitCode: pgtype.Int4{Int32: *input.ExitCode, Valid: true}})
+	n, err := a.queries.RequestExecutionFinish(ctx, database.RequestExecutionFinishParams{ID: rec.ID, ExitCode: pgtype.Int4{Int32: *input.ExitCode, Valid: true}, FailureReason: input.FailureReason, TraceIncomplete: input.TraceIncomplete})
 	if err != nil || n != 1 {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return

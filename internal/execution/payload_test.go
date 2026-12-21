@@ -104,3 +104,18 @@ func TestTraceLongLinePreservesUTF8(t *testing.T) {
 		t.Fatal("long line was not streamed at a complete character boundary")
 	}
 }
+
+func TestTraceOutputLimit(t *testing.T) {
+	chunk := []byte("ab€cd")
+	output := LimitTrace(chunk, 0, 4, false)
+	if !utf8.Valid(output) || !bytes.HasPrefix(output, []byte("ab\n")) || !bytes.Contains(output, []byte("Job execution will continue")) {
+		t.Fatalf("unexpected truncated trace: %q", output)
+	}
+	if next := LimitTrace([]byte("more"), int64(len(output)), 4, false); len(next) != 0 {
+		t.Fatalf("truncation repeated: %q", next)
+	}
+	footer := []byte("Job succeeded\n")
+	if next := LimitTrace(footer, int64(len(output)), 4, true); !bytes.Equal(next, footer) {
+		t.Fatalf("final trace lost: %q", next)
+	}
+}

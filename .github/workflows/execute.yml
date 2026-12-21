@@ -81,6 +81,9 @@ jobs:
           transfer=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-all-errors)
           cache_fetch=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-connrefused)
           "${request[@]}" "${auth[@]}" "$base/config" -o "$scratch/config.json"
+          artifact_attempts="$(jq -r '.artifact_download_attempts // 1' "$scratch/config.json")"
+          artifact_direct=()
+          if [[ "$(jq -r 'if has("artifact_direct_download") then .artifact_direct_download else true end' "$scratch/config.json")" == true ]]; then artifact_direct=(--direct-download); fi
           "${request[@]}" "${auth[@]}" "$base/script?stage=script" -o "$scratch/main.sh"
           "${request[@]}" "${auth[@]}" "$base/script?stage=after_script&status=success" -o "$scratch/after-success.sh"
           "${request[@]}" "${auth[@]}" "$base/script?stage=after_script&status=failed" -o "$scratch/after-failure.sh"
@@ -97,20 +100,24 @@ jobs:
             docker run --rm --label "foreman.execution=$EXECUTION_ID" \
               --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges \
               --env FF_USE_FASTZIP=true \
-              --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/workspace \
+              --env GIT_CONFIG_COUNT=3 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/workspace \
+              --env GIT_CONFIG_KEY_1=core.fsmonitor --env GIT_CONFIG_VALUE_1=false \
+              --env GIT_CONFIG_KEY_2=core.hooksPath --env GIT_CONFIG_VALUE_2=/dev/null \
               --mount "type=bind,source=$scratch/workspace,target=/workspace" \
               --mount "type=bind,source=$scratch/cache,target=/cache" \
               --workdir /workspace --entrypoint /usr/bin/gitlab-runner-helper "$helper" "$@"
           }
 
           pull_image() {
-            local image="$1"
-            shift
+            local image="$1" platform="$2"
+            shift 2
+            local options=()
+            if [[ -n "$platform" ]]; then options+=(--platform "$platform"); fi
             for policy in "$@"; do
               case "$policy" in
-                always) if docker pull "$image"; then return 0; fi ;;
-                if-not-present) if docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"; then return 0; fi ;;
-                never) if docker image inspect "$image" >/dev/null 2>&1; then return 0; fi ;;
+                always) if docker pull "${options[@]}" "$image"; then return 0; fi ;;
+                if-not-present) if docker image inspect "${options[@]}" "$image" >/dev/null 2>&1 || docker pull "${options[@]}" "$image"; then return 0; fi ;;
+                never) if docker image inspect "${options[@]}" "$image" >/dev/null 2>&1; then return 0; fi ;;
               esac
             done
             return 1
@@ -131,6 +138,13 @@ jobs:
           run_job() {
             local image repo sha strategy depth timeout job_token job_id
             image="$(jq -er .image "$scratch/config.json")"
+            image_platform="$(jq -r '.image_platform // empty' "$scratch/config.json")"
+            image_user_override="$(jq -r '.image_user // empty' "$scratch/config.json")"
+            image_options=()
+            platform_options=()
+            if [[ -n "$image_platform" ]]; then platform_options+=(--platform "$image_platform"); fi
+            image_options+=("${platform_options[@]}")
+            if [[ -n "$image_user_override" ]]; then image_options+=(--user "$image_user_override"); fi
             repo="$(jq -er .repository "$scratch/config.json")"
             sha="$(jq -er .sha "$scratch/config.json")"
             strategy="$(jq -er .git_strategy "$scratch/config.json")"
@@ -141,16 +155,16 @@ jobs:
             [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._/@:-]*$ ]]
             [[ "$sha" =~ ^([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$ ]]
             [[ "$depth" =~ ^[0-9]+$ && "$timeout" =~ ^[0-9]+$ ]]
-            trap 'section_end; if [[ -n "${main_pull_pid:-}" ]]; then kill "$main_pull_pid" 2>/dev/null || true; fi' EXIT
+            service_log_pids=()
+            trap 'section_end; if [[ -n "${main_pull_pid:-}" ]]; then kill "$main_pull_pid" 2>/dev/null || true; fi; for service_log_pid in "${service_log_pids[@]}"; do kill "$service_log_pid" 2>/dev/null || true; done' EXIT
             echo "Running with Foreman 3.0"
             printf '  on GitHub Actions %s %s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            printf '  Workflow run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             section_start prepare_executor 'Preparing the "docker" executor'
             printf 'Using Docker executor with image %s ...\n' "$image"
             section_start get_sources 'Getting source from Git repository'
             if [[ "$strategy" == fetch || "$strategy" == clone ]]; then
               if (( depth > 0 )); then printf 'Fetching changes with git depth set to %s...\n' "$depth"; else echo 'Fetching changes...'; fi
-              git -C "$scratch/workspace" init --quiet
-              git -C "$scratch/workspace" remote add origin "$repo"
               basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 | tr -d '\n')"
               origin="$(jq -r '.gitlab_origin // empty' "$scratch/config.json")"
               if [[ -z "$origin" ]]; then
@@ -167,16 +181,39 @@ jobs:
                   -c "url.$origin/.insteadOf=ssh://git@$gitlab_host/"
                   -c "url.$origin/.insteadOf=git://$gitlab_host/")
               fi
-              fetch_args=(--no-tags)
+              fetch_args=()
               if (( depth > 0 )); then fetch_args+=(--depth "$depth"); fi
+              while IFS= read -r -d '' flag; do fetch_args+=("$flag"); done < <(jq -j '(.fetch_flags // ["--no-tags", "--quiet"])[] | ., "\u0000"' "$scratch/config.json")
               refs=()
               while IFS= read -r ref; do refs+=("$ref"); done < <(jq -r '.refspecs[]?' "$scratch/config.json")
               if (( ${#refs[@]} == 0 )); then refs=("$sha"); fi
-              GIT_TERMINAL_PROMPT=0 git -C "$scratch/workspace" "${git_options[@]}" fetch --quiet "${fetch_args[@]}" origin "${refs[@]}"
+              object_format="$(jq -r '.object_format // "sha1"' "$scratch/config.json")"
+              git_version="$(git --version)"
+              if [[ "$(jq -r '.native_clone // false' "$scratch/config.json")" == true && "$git_version" =~ ([0-9]+)\.([0-9]+) ]] &&
+                (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 49) )); then
+                clone_args=(--no-checkout --origin origin --revision "$sha")
+                if (( depth > 0 )); then clone_args+=(--depth "$depth"); fi
+                while IFS= read -r -d '' flag; do clone_args+=("$flag"); done < <(jq -j '.clone_flags[]? | ., "\u0000"' "$scratch/config.json")
+                printf 'Cloning repository for %.8s...\n' "$sha"
+                GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 git "${git_options[@]}" -c "init.defaultObjectFormat=$object_format" clone "${clone_args[@]}" "$repo" "$scratch/workspace"
+                git -C "$scratch/workspace" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+              else
+                git -C "$scratch/workspace" init --quiet --object-format="$object_format"
+                git -C "$scratch/workspace" remote add origin "$repo"
+              fi
+              GIT_TERMINAL_PROMPT=0 git -C "$scratch/workspace" "${git_options[@]}" fetch --no-recurse-submodules "${fetch_args[@]}" origin "${refs[@]}"
               if [[ "$(jq -r 'if has("checkout") then .checkout else true end' "$scratch/config.json")" == true ]]; then
                 printf 'Checking out %.8s as detached HEAD...\n' "$sha"
                 lfs_skip=0
-                [[ "$(jq -r '.lfs_skip_smudge // false' "$scratch/config.json")" != true ]] || lfs_skip=1
+                lfs_pull=false
+                lfs_flags=()
+                while IFS= read -r -d '' flag; do lfs_flags+=("$flag"); done < <(jq -j '.lfs_pull_flags[]? | ., "\u0000"' "$scratch/config.json")
+                if [[ "$(jq -r '.lfs_skip_smudge // false' "$scratch/config.json")" == true ]]; then
+                  lfs_skip=1
+                elif (( ${#lfs_flags[@]} > 0 )); then
+                  lfs_skip=1
+                  lfs_pull=true
+                fi
                 GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$scratch/workspace" "${git_options[@]}" checkout --quiet --detach "$sha"
                 submodule_strategy="$(jq -r '.submodule_strategy // "none"' "$scratch/config.json")"
                 if [[ "$submodule_strategy" == normal || "$submodule_strategy" == recursive ]]; then
@@ -184,9 +221,21 @@ jobs:
                   [[ "$submodule_strategy" != recursive ]] || submodule_args+=(--recursive)
                   submodule_depth="$(jq -r '.submodule_depth // 0' "$scratch/config.json")"
                   if (( submodule_depth > 0 )); then submodule_args+=(--depth "$submodule_depth"); fi
+                  while IFS= read -r -d '' flag; do submodule_args+=("$flag"); done < <(jq -j '.submodule_flags[]? | ., "\u0000"' "$scratch/config.json")
                   submodule_args+=(--)
                   while IFS= read -r -d '' submodule_path; do submodule_args+=("$submodule_path"); done < <(jq -j '.submodule_paths[]? | ., "\u0000"' "$scratch/config.json")
                   GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$scratch/workspace" "${git_options[@]}" "${submodule_args[@]}"
+                fi
+                if [[ "$lfs_pull" == true ]]; then
+                  echo 'Downloading Git LFS objects...'
+                  GIT_TERMINAL_PROMPT=0 git -C "$scratch/workspace" "${git_options[@]}" lfs pull "${lfs_flags[@]}" origin
+                  if [[ "$submodule_strategy" != none ]]; then
+                    git -C "$scratch/workspace" "${git_options[@]}" submodule foreach --quiet --recursive 'printf "%s\0" "$displaypath"' > "$scratch/lfs-submodules"
+                    while IFS= read -r -d '' submodule_dir; do
+                      case "$submodule_dir" in ''|/*|..|../*|*/../*|*/..) exit 1 ;; esac
+                      GIT_TERMINAL_PROMPT=0 git -C "$scratch/workspace/$submodule_dir" "${git_options[@]}" lfs pull "${lfs_flags[@]}" origin
+                    done < "$scratch/lfs-submodules"
+                  fi
                 fi
               fi
               unset basic git_options
@@ -208,7 +257,7 @@ jobs:
 
             mapfile -t main_policies < <(jq -r '.pull_policies[]' "$scratch/config.json")
             : > "$scratch/image-pull.log"
-            pull_image "$image" "${main_policies[@]}" > "$scratch/image-pull.log" 2>&1 &
+            pull_image "$image" "$image_platform" "${main_policies[@]}" > "$scratch/image-pull.log" 2>&1 &
             main_pull_pid=$!
 
             # Download cache archives to a private scratch directory, then
@@ -236,7 +285,14 @@ jobs:
             while IFS= read -r dependency; do
               dep_id="$(jq -er .id <<< "$dependency")"
               printf 'Downloading artifacts for job %s...\n' "$dep_id"
-              helper_run artifacts-downloader --url "$base/dependencies" --id "$dep_id" --token "$helper_token"
+              downloaded=false
+              for ((attempt=1; attempt<=artifact_attempts; attempt++)); do
+                if helper_run artifacts-downloader --url "$base/dependencies" --id "$dep_id" --token "$helper_token" "${artifact_direct[@]}"; then
+                  downloaded=true
+                  break
+                fi
+              done
+              [[ "$downloaded" == true ]] || return 1
             done < <(jq -c '.dependencies[]?' "$scratch/config.json")
 
             # The upstream shell also writes file variables and temporary
@@ -247,11 +303,27 @@ jobs:
             tail --pid="$main_pull_pid" --sleep-interval=0.2 -n +1 -f "$scratch/image-pull.log"
             wait "$main_pull_pid"
             main_pull_pid=""
-            image_user="$(docker image inspect --format '{{.Config.User}}' "$image")"
+            if [[ "$(jq -r '.use_step_runner // false' "$scratch/config.json")" == true ]]; then
+              echo 'Installing GitLab Step Runner v0.46.0...'
+              case "$(docker image inspect "${platform_options[@]}" --format '{{.Architecture}}' "$image")" in
+                amd64) step_arch=amd64; step_sha=1df20c121af6bfc4d273fbd813173ce2a21d25393b37dc72177bd720346c7c1a ;;
+                arm64) step_arch=arm64; step_sha=55cc71620f7b9b42087e3baa1135806a9140a990bf843069eb0d07ba0511f4b4 ;;
+                arm) step_arch=arm; step_sha=b8e9d30de6c3bb919d3e656024e12bf762d1baec02d3e03c43ed36c8f2a2da67 ;;
+                386) step_arch=386; step_sha=ad24e8bfa153116ba5e888690dac1043c655e2902eb2e6d3fba6d7543a9aaf5b ;;
+                ppc64le) step_arch=ppc64le; step_sha=26963e51770ae99fe2e6c052e6576bd5b984cd0a85c582e78c71fe7ec55dbb7c ;;
+                s390x) step_arch=s390x; step_sha=49f7a67d1f4d9e98c6bffddcee51bb233eee2a05555aa93fc34ee2d6bbceb0ce ;;
+                *) echo 'ERROR: unsupported Step Runner architecture'; return 1 ;;
+              esac
+              curl --fail --location --silent --show-error --max-time 300 --retry 2 "https://gitlab.com/api/v4/projects/52469398/packages/generic/step-runner/v0.46.0/step-runner-linux-$step_arch" -o "$scratch/step-runner"
+              printf '%s  %s\n' "$step_sha" "$scratch/step-runner" | sha256sum -c -
+              chmod 0555 "$scratch/step-runner"
+            fi
+            image_user="$image_user_override"
+            if [[ -z "$image_user" ]]; then image_user="$(docker image inspect "${platform_options[@]}" --format '{{.Config.User}}' "$image")"; fi
             case "${image_user%%:*}" in
               ''|root|0) ;;
               *)
-                identity="$(docker run --rm --pull never --network none --cap-drop ALL \
+                identity="$(docker run --rm --pull never --network none --cap-drop ALL "${image_options[@]}" \
                   --security-opt no-new-privileges --label "foreman.execution=$EXECUTION_ID" \
                   --entrypoint /bin/sh "$image" -c 'printf "%s:%s\n" "$(id -u)" "$(id -g)"')"
                 [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || { echo "ERROR: cannot determine build container user"; return 1; }
@@ -263,15 +335,20 @@ jobs:
             docker network create "$container" >/dev/null
             service_index=0
             health_pids=()
+            debug_services="$(jq -r '.debug_services // false' "$scratch/config.json")"
             mkdir -m 0777 "$scratch/dind-certs"
             privileged_services=false
             while IFS= read -r service; do
               service_name="$container-s-$service_index"
               service_image="$(jq -er .image <<< "$service")"
+              service_platform="$(jq -r '.platform // empty' <<< "$service")"
+              service_user="$(jq -r '.user // empty' <<< "$service")"
               printf 'Starting service %s ...\n' "$service_image"
               mapfile -t policies < <(jq -r '.pull_policies[]' <<< "$service")
-              pull_image "$service_image" "${policies[@]}"
+              pull_image "$service_image" "$service_platform" "${policies[@]}"
               options=(--detach --pull never --name "$service_name" --network "$container" --mount "type=bind,source=$scratch/workspace,target=/workspace" --label "foreman.execution=$EXECUTION_ID")
+              if [[ -n "$service_platform" ]]; then options+=(--platform "$service_platform"); fi
+              if [[ -n "$service_user" ]]; then options+=(--user "$service_user"); fi
               if [[ "$(jq -r '.privileged // false' <<< "$service")" == true ]]; then
                 options+=(--privileged --mount "type=bind,source=$scratch/dind-certs,target=/certs/client")
                 privileged_services=true
@@ -287,8 +364,13 @@ jobs:
                 command=("${entrypoint[@]:1}" "${command[@]}")
               fi
               docker run "${options[@]}" -- "$service_image" "${command[@]}" >/dev/null
+              if [[ "$debug_services" == true ]]; then
+                (docker logs --follow "$service_name" 2>&1 | while IFS= read -r line || [[ -n "$line" ]]; do printf '[%s] %s\n' "$service_image" "$line"; done) &
+                service_log_pids+=("$!")
+              fi
               health=(-e "WAIT_FOR_SERVICE_TCP_ADDR=$service_name")
-              mapfile -t ports < <(docker inspect "$service_name" | jq -r '.[0].Config.ExposedPorts // {} | keys[] | select(endswith("/tcp")) | split("/")[0]' | head -20)
+              health_port="$(jq -r '.health_port // 0' <<< "$service")"
+              if (( health_port > 0 )); then ports=("$health_port"); else mapfile -t ports < <(docker inspect "$service_name" | jq -r '.[0].Config.ExposedPorts // {} | keys[] | select(endswith("/tcp")) | split("/")[0]' | head -20); fi
               for port in "${ports[@]}"; do health+=(-e "WAIT_FOR_SERVICE_${port}_TCP_PORT=$port"); done
               if (( ${#ports[@]} )); then
                 (timeout 30 docker run --rm --label "foreman.execution=$EXECUTION_ID" --network "$container" "${health[@]}" --entrypoint /usr/bin/gitlab-runner-helper "$helper" health-check || echo "WARNING: service $service_name did not respond within 30 seconds") &
@@ -302,21 +384,64 @@ jobs:
           #!/bin/sh
           set +e
           if command -v bash >/dev/null 2>&1; then shell=bash; else shell=sh; fi
+          run_stage() {
+            seconds="$1"; required="$2"; stage="$3"; script="$4"
+            stage_timeout_hit=false
+            if [ "$seconds" -gt 0 ]; then
+              if command -v timeout >/dev/null 2>&1; then
+                stage_status=/workspace.tmp/.foreman-stage-status
+                rm -f "$stage_status"
+                timeout -k 5 "$seconds" /bin/sh -c '"$1" "$2"; code=$?; printf "%s\n" "$code" > "$3"; exit "$code"' _ "$shell" "$script" "$stage_status"
+                stage_result=$?
+                if [ ! -f "$stage_status" ] && { [ "$stage_result" -eq 124 ] || [ "$stage_result" -eq 137 ]; }; then
+                  stage_timeout_hit=true
+                  printf 'ERROR: %s exceeded its %s-second timeout\n' "$stage" "$seconds"
+                fi
+                return "$stage_result"
+              elif [ "$required" = true ]; then
+                printf 'ERROR: %s timeout requires the timeout utility in the build image\n' "$stage"
+                return 125
+              else
+                printf 'WARNING: %s uses the job deadline because the image has no timeout utility\n' "$stage"
+              fi
+            fi
+            "$shell" "$script"
+          }
           printf '\033[0Ksection_start:%s:step_script\r\033[0K\033[36;1mExecuting "step_script" stage of the job script\033[0m\n' "$(date +%s)"
-          "$shell" /foreman/main.sh
+          run_stage "${FOREMAN_SCRIPT_TIMEOUT:-0}" true step_script /foreman/main.sh
           result=$?
+          result_reason=completed
+          if [ "$stage_timeout_hit" = true ]; then result_reason=job_execution_timeout; fi
           printf '\n\033[0Ksection_end:%s:step_script\r\033[0K\n' "$(date +%s)"
           if [ "$result" -eq 0 ]; then after=/foreman/after-success.sh; else after=/foreman/after-failure.sh; fi
           if [ -s "$after" ]; then
             printf '\033[0Ksection_start:%s:after_script\r\033[0K\033[36;1mRunning after_script\033[0m\n' "$(date +%s)"
-            "$shell" "$after" || echo 'WARNING: after_script failed, but job will continue unaffected'
+            run_stage "${FOREMAN_AFTER_SCRIPT_TIMEOUT:-300}" "${FOREMAN_AFTER_TIMEOUT_EXPLICIT:-false}" after_script "$after"
+            after_result=$?
+            if [ "$after_result" -ne 0 ]; then
+              if [ "${FOREMAN_AFTER_SCRIPT_IGNORE_ERRORS:-true}" = true ]; then
+                echo 'WARNING: after_script failed, but job will continue unaffected'
+              elif [ "$result" -eq 0 ]; then
+                result=$after_result
+                if [ "$stage_timeout_hit" = true ]; then result_reason=job_execution_timeout; fi
+              fi
+            fi
             printf '\n\033[0Ksection_end:%s:after_script\r\033[0K\n' "$(date +%s)"
           fi
+          printf '%s\n' "$result_reason" > /foreman/result
           exit "$result"
           SCRIPT
             chmod 0644 "$scratch/entry.sh"
             mapfile -d '' -t image_entrypoint < <(jq -j '.entrypoint[]? | ., "\u0000"' "$scratch/config.json")
-            entry_options=()
+            entry_options=("${image_options[@]}")
+            entry_options+=(--env "FOREMAN_AFTER_SCRIPT_IGNORE_ERRORS=$(jq -r 'if has("after_script_ignore_errors") then .after_script_ignore_errors else true end' "$scratch/config.json")")
+            entry_options+=(--env "FOREMAN_SCRIPT_TIMEOUT=$(jq -r '.script_timeout // 0' "$scratch/config.json")")
+            entry_options+=(--env "FOREMAN_AFTER_SCRIPT_TIMEOUT=$(jq -r '.after_script_timeout // 300' "$scratch/config.json")")
+            entry_options+=(--env "FOREMAN_AFTER_TIMEOUT_EXPLICIT=$(jq -r '.after_timeout_explicit // false' "$scratch/config.json")")
+            : > "$scratch/job-result"
+            chmod 0666 "$scratch/job-result"
+            entry_options+=(--mount "type=bind,source=$scratch/job-result,target=/foreman/result")
+            if [[ -f "$scratch/step-runner" ]]; then entry_options+=(--mount "type=bind,source=$scratch/step-runner,target=/foreman/step-runner,readonly"); fi
             if [[ "$privileged_services" == true ]]; then
               entry_options+=(--mount "type=bind,source=$scratch/dind-certs,target=/certs/client,readonly")
             fi
@@ -339,9 +464,16 @@ jobs:
               --mount "type=bind,source=$scratch/after-failure.sh,target=/foreman/after-failure.sh,readonly" \
               --mount "type=bind,source=$scratch/entry.sh,target=/foreman/entry.sh,readonly" \
               --workdir /workspace "${entry_options[@]}" -- "$image" "${entry_command[@]}" || result=$?
+            if (( result != 0 )); then
+              if [[ "$(head -c 64 "$scratch/job-result")" == job_execution_timeout ]] || { [[ ! -s "$scratch/job-result" ]] && (( result == 124 || result == 137 )); }; then
+                printf 'job_execution_timeout' > "$scratch/failure-reason"
+              fi
+            fi
             # The job container is gone before helpers read the workspace.
             docker rm -f "$container" >/dev/null 2>&1 || true
             for (( i=0; i<service_index; i++ )); do docker rm -f "$container-s-$i" >/dev/null 2>&1 || true; done
+            for service_log_pid in "${service_log_pids[@]}"; do wait "$service_log_pid" || true; done
+            service_log_pids=()
             if (( result == 0 )); then outcome=on_success; status_label=successful; cache_section=archive_cache; else outcome=on_failure; status_label=failed; cache_section=archive_cache_on_failure; fi
 
             section_end
@@ -396,21 +528,48 @@ jobs:
           marker="$(openssl rand -hex 32)"
           printf '::stop-commands::%s\n' "$marker"
           offset=0
-          next_heartbeat=$SECONDS
-          while kill -0 "$pid" 2>/dev/null || (( offset < $(stat -c%s "$log") )); do
-            dd if="$log" of="$scratch/chunk" bs=64K iflag=skip_bytes,count_bytes skip="$offset" count=65536 status=none
-            size="$(stat -c%s "$scratch/chunk")"
-            if (( size > 0 )); then
-              "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" \
-                -H "Content-Type: application/octet-stream" --data-binary @"$scratch/chunk" \
-                "$base/trace" -o "$scratch/masked"
+          trace_incomplete=false
+          trace_request=(curl --fail --silent --show-error --max-time 45 --retry 3 --retry-delay 2 --retry-connrefused)
+          send_trace() {
+            local file="$1" final="$2" status
+            local final_header=()
+            if [[ "$final" == true ]]; then final_header=(-H 'X-Foreman-Final: true'); fi
+            if status="$("${trace_request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" \
+              "${final_header[@]}" -H 'Content-Type: application/octet-stream' --data-binary @"$file" \
+              "$base/trace" -o "$scratch/masked" -w '%{http_code}')"; then
               cat "$scratch/masked"
-              offset=$((offset + size))
-            else
+              return 0
+            fi
+            case "$status" in 401|409) return 2 ;; esac
+            echo 'WARNING: Trace delivery could not be confirmed; the job will continue'
+            trace_incomplete=true
+            return 1
+          }
+          check_heartbeat() {
+            local status
+            if status="$("${trace_request[@]}" "${auth[@]}" -X POST "$base/heartbeat" -o /dev/null -w '%{http_code}')"; then return 0; fi
+            case "$status" in 401|409) return 2 ;; esac
+            return 0
+          }
+          next_heartbeat=$SECONDS
+          while kill -0 "$pid" 2>/dev/null || { [[ "$trace_incomplete" == false ]] && (( offset < $(stat -c%s "$log") )); }; do
+            if [[ "$trace_incomplete" == true ]]; then
               sleep 2
+            else
+              dd if="$log" of="$scratch/chunk" bs=64K iflag=skip_bytes,count_bytes skip="$offset" count=65536 status=none
+              size="$(stat -c%s "$scratch/chunk")"
+              if (( size > 0 )); then
+                if send_trace "$scratch/chunk" false; then
+                  offset=$((offset + size))
+                elif (( $? == 2 )); then
+                  exit 1
+                fi
+              else
+                sleep 2
+              fi
             fi
             if (( SECONDS >= next_heartbeat )); then
-              "${request[@]}" "${auth[@]}" -X POST "$base/heartbeat" -o /dev/null
+              if ! check_heartbeat; then exit 1; fi
               next_heartbeat=$((SECONDS + 15))
             fi
           done
@@ -425,12 +584,14 @@ jobs:
             section_end
             if (( exit_code == 0 )); then printf '\033[32;1mJob succeeded\033[0m\n'; else printf '\033[31;1mERROR: Job failed: exit code %s\033[0m\n' "$exit_code"; fi
           } > "$scratch/final-trace"
-          "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" \
-            -H 'X-Foreman-Final: true' -H 'Content-Type: application/octet-stream' --data-binary @"$scratch/final-trace" "$base/trace" -o "$scratch/masked"
-          cat "$scratch/masked"
+          if [[ "$trace_incomplete" == false ]]; then
+            if send_trace "$scratch/final-trace" true; then :; elif (( $? == 2 )); then exit 1; fi
+          fi
           printf '\n::%s::\n' "$marker"
+          failure_reason=""
+          if [[ -f "$scratch/failure-reason" ]]; then failure_reason="$(cat "$scratch/failure-reason")"; fi
           "${request[@]}" "${auth[@]}" -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --argjson code "$exit_code" '{exit_code:$code}')" "$base/finish" -o /dev/null
+            --data "$(jq -nc --argjson code "$exit_code" --arg reason "$failure_reason" --argjson incomplete "$trace_incomplete" '{exit_code:$code,failure_reason:$reason,trace_incomplete:$incomplete}')" "$base/finish" -o /dev/null
           exit "$exit_code"
 
   unix-shell:
@@ -531,6 +692,9 @@ jobs:
           cache_fetch=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-connrefused)
           request=(curl --fail --silent --show-error --max-time 100 --retry 5 --retry-all-errors)
           "${request[@]}" "${auth[@]}" "$base/config" -o "$scratch/config.json"
+          artifact_attempts="$(jq -r '.artifact_download_attempts // 1' "$scratch/config.json")"
+          artifact_direct=()
+          if [[ "$(jq -r 'if has("artifact_direct_download") then .artifact_direct_download else true end' "$scratch/config.json")" == true ]]; then artifact_direct=(--direct-download); fi
           [[ "$(jq -er .workspace "$scratch/config.json")" == "$workspace" && "$(jq -er .executor "$scratch/config.json")" == "$EXECUTOR" ]]
           scripts="$job_root/scripts"
           mkdir -m 0755 "$scripts"
@@ -538,6 +702,19 @@ jobs:
           "${request[@]}" "${auth[@]}" "$base/script?stage=after_script&status=success" -o "$scripts/after-success.sh"
           "${request[@]}" "${auth[@]}" "$base/script?stage=after_script&status=failed" -o "$scripts/after-failure.sh"
           chmod 0444 "$scripts/"*.sh
+
+          if [[ "$(jq -r '.use_step_runner // false' "$scratch/config.json")" == true ]]; then
+            case "$os/$(uname -m)" in
+              Linux/x86_64) step_platform=linux-amd64; step_sha=1df20c121af6bfc4d273fbd813173ce2a21d25393b37dc72177bd720346c7c1a ;;
+              Linux/aarch64|Linux/arm64) step_platform=linux-arm64; step_sha=55cc71620f7b9b42087e3baa1135806a9140a990bf843069eb0d07ba0511f4b4 ;;
+              Darwin/x86_64) step_platform=darwin-amd64; step_sha=3b93b783fed3af7cb81f9496279f151c4ad3719db1b786f130effa29e7b65db3 ;;
+              Darwin/arm64) step_platform=darwin-arm64; step_sha=20250a3938b8e7cc3a990bb3f2307b9b81ee878b3a526b23478fea6d9a8a963b ;;
+              *) exit 1 ;;
+            esac
+            curl --fail --location --silent --show-error --max-time 300 --retry 2 "https://gitlab.com/api/v4/projects/52469398/packages/generic/step-runner/v0.46.0/step-runner-$step_platform" -o "$scripts/step-runner"
+            printf '%s  %s\n' "$step_sha" "$scripts/step-runner" | shasum -a 256 -c -
+            chmod 0555 "$scripts/step-runner"
+          fi
 
           # Use the official upstream runner's helper subcommands; the
           # downloaded executable is never invoked by the job account.
@@ -553,7 +730,7 @@ jobs:
             printf '%s  %s\n' "$sha" "$scratch/gitlab-runner" | shasum -a 256 -c -
             chmod 0700 "$scratch/gitlab-runner"
           fi
-          helper_run() { (cd "$workspace" && FF_USE_FASTZIP=true "$scratch/gitlab-runner" "$@"); }
+          helper_run() { (cd "$workspace" && FF_USE_FASTZIP=true GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null "$scratch/gitlab-runner" "$@"); }
 
           # Expose standard system and globally installed hosted-runner
           # tools, excluding controller-owned home and temporary paths.
@@ -565,6 +742,26 @@ jobs:
           done
           job_command() {
             (cd "$job_root" && sudo -n -u "$job_user" -- env -i HOME="$workspace" USER="$job_user" LOGNAME="$job_user" PATH="$safe_path" TERM=dumb /bin/bash -c 'cd "$HOME" && exec /bin/bash "$@"' _ "$@")
+          }
+          job_stage() {
+            local seconds="$1" stage="$2" script="$3" stage_result=0 stage_watchdog=""
+            local marker="$scratch/stage-timed-out"
+            rm -f "$marker"
+            if (( seconds > 0 )); then
+              (sleep "$seconds" & sleeper=$!; trap 'kill "$sleeper" 2>/dev/null || true; exit 0' TERM; wait "$sleeper" || exit; touch "$marker"; sudo -n pkill -KILL -u "$job_user" 2>/dev/null || true) &
+              stage_watchdog=$!
+            fi
+            job_command "$script" || stage_result=$?
+            if [[ -n "$stage_watchdog" ]]; then
+              if [[ ! -e "$marker" ]]; then kill "$stage_watchdog" 2>/dev/null || true; fi
+              wait "$stage_watchdog" 2>/dev/null || true
+            fi
+            if [[ -e "$marker" ]]; then
+              sudo -n pkill -KILL -u "$job_user" 2>/dev/null || true
+              printf 'ERROR: %s exceeded its %s-second timeout\n' "$stage" "$seconds"
+              return 124
+            fi
+            return "$stage_result"
           }
           size_of() { wc -c < "$1" | tr -d '[:space:]'; }
           section_end() {
@@ -590,6 +787,7 @@ jobs:
             trap section_end EXIT
             echo 'Running with Foreman 3.0'
             printf '  on GitHub Actions %s %s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            printf '  Workflow run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             section_start prepare_executor 'Preparing the "shell" executor'
             printf 'Using Shell (bash) executor on %s...\n' "$os"
             section_start prepare_script 'Preparing environment'
@@ -597,8 +795,6 @@ jobs:
             section_start get_sources 'Getting source from Git repository'
             if [[ "$strategy" == fetch || "$strategy" == clone ]]; then
               if (( depth > 0 )); then printf 'Fetching changes with git depth set to %s...\n' "$depth"; else echo 'Fetching changes...'; fi
-              git -C "$workspace" init --quiet
-              git -C "$workspace" remote add origin "$repo"
               basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 | tr -d '\n')"
               origin="$(jq -r '.gitlab_origin // empty' "$scratch/config.json")"
               if [[ -z "$origin" ]]; then
@@ -615,16 +811,39 @@ jobs:
                   -c "url.$origin/.insteadOf=ssh://git@$gitlab_host/"
                   -c "url.$origin/.insteadOf=git://$gitlab_host/")
               fi
-              fetch_args=(--no-tags)
+              fetch_args=()
               if (( depth > 0 )); then fetch_args+=(--depth "$depth"); fi
+              while IFS= read -r -d '' flag; do fetch_args+=("$flag"); done < <(jq -j '(.fetch_flags // ["--no-tags", "--quiet"])[] | ., "\u0000"' "$scratch/config.json")
               refs=()
               while IFS= read -r ref; do refs+=("$ref"); done < <(jq -r '.refspecs[]?' "$scratch/config.json")
               if (( ${#refs[@]} == 0 )); then refs=("$sha"); fi
-              GIT_TERMINAL_PROMPT=0 git -C "$workspace" "${git_options[@]}" fetch --quiet "${fetch_args[@]}" origin "${refs[@]}"
+              object_format="$(jq -r '.object_format // "sha1"' "$scratch/config.json")"
+              git_version="$(git --version)"
+              if [[ "$(jq -r '.native_clone // false' "$scratch/config.json")" == true && "$git_version" =~ ([0-9]+)\.([0-9]+) ]] &&
+                (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 49) )); then
+                clone_args=(--no-checkout --origin origin --revision "$sha")
+                if (( depth > 0 )); then clone_args+=(--depth "$depth"); fi
+                while IFS= read -r -d '' flag; do clone_args+=("$flag"); done < <(jq -j '.clone_flags[]? | ., "\u0000"' "$scratch/config.json")
+                printf 'Cloning repository for %.8s...\n' "$sha"
+                GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 git "${git_options[@]}" -c "init.defaultObjectFormat=$object_format" clone "${clone_args[@]}" "$repo" "$workspace"
+                git -C "$workspace" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+              else
+                git -C "$workspace" init --quiet --object-format="$object_format"
+                git -C "$workspace" remote add origin "$repo"
+              fi
+              GIT_TERMINAL_PROMPT=0 git -C "$workspace" "${git_options[@]}" fetch --no-recurse-submodules "${fetch_args[@]}" origin "${refs[@]}"
               if [[ "$(jq -r 'if has("checkout") then .checkout else true end' "$scratch/config.json")" == true ]]; then
                 printf 'Checking out %.8s as detached HEAD...\n' "$sha"
                 lfs_skip=0
-                [[ "$(jq -r '.lfs_skip_smudge // false' "$scratch/config.json")" != true ]] || lfs_skip=1
+                lfs_pull=false
+                lfs_flags=()
+                while IFS= read -r -d '' flag; do lfs_flags+=("$flag"); done < <(jq -j '.lfs_pull_flags[]? | ., "\u0000"' "$scratch/config.json")
+                if [[ "$(jq -r '.lfs_skip_smudge // false' "$scratch/config.json")" == true ]]; then
+                  lfs_skip=1
+                elif (( ${#lfs_flags[@]} > 0 )); then
+                  lfs_skip=1
+                  lfs_pull=true
+                fi
                 GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$workspace" "${git_options[@]}" checkout --quiet --detach "$sha"
                 submodule_strategy="$(jq -r '.submodule_strategy // "none"' "$scratch/config.json")"
                 if [[ "$submodule_strategy" == normal || "$submodule_strategy" == recursive ]]; then
@@ -632,9 +851,21 @@ jobs:
                   [[ "$submodule_strategy" != recursive ]] || submodule_args+=(--recursive)
                   submodule_depth="$(jq -r '.submodule_depth // 0' "$scratch/config.json")"
                   if (( submodule_depth > 0 )); then submodule_args+=(--depth "$submodule_depth"); fi
+                  while IFS= read -r -d '' flag; do submodule_args+=("$flag"); done < <(jq -j '.submodule_flags[]? | ., "\u0000"' "$scratch/config.json")
                   submodule_args+=(--)
                   while IFS= read -r -d '' submodule_path; do submodule_args+=("$submodule_path"); done < <(jq -j '.submodule_paths[]? | ., "\u0000"' "$scratch/config.json")
                   GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$workspace" "${git_options[@]}" "${submodule_args[@]}"
+                fi
+                if [[ "$lfs_pull" == true ]]; then
+                  echo 'Downloading Git LFS objects...'
+                  GIT_TERMINAL_PROMPT=0 git -C "$workspace" "${git_options[@]}" lfs pull "${lfs_flags[@]}" origin
+                  if [[ "$submodule_strategy" != none ]]; then
+                    git -C "$workspace" "${git_options[@]}" submodule foreach --quiet --recursive 'printf "%s\0" "$displaypath"' > "$scratch/lfs-submodules"
+                    while IFS= read -r -d '' submodule_dir; do
+                      case "$submodule_dir" in ''|/*|..|../*|*/../*|*/..) exit 1 ;; esac
+                      GIT_TERMINAL_PROMPT=0 git -C "$workspace/$submodule_dir" "${git_options[@]}" lfs pull "${lfs_flags[@]}" origin
+                    done < "$scratch/lfs-submodules"
+                  fi
                 fi
               fi
               unset basic git_options
@@ -663,7 +894,14 @@ jobs:
             while IFS= read -r dependency; do
               dep_id="$(jq -er .id <<< "$dependency")"
               printf 'Downloading artifacts for job %s...\n' "$dep_id"
-              helper_run artifacts-downloader --url "$base/dependencies" --id "$dep_id" --token "$helper_token"
+              downloaded=false
+              for ((attempt=1; attempt<=artifact_attempts; attempt++)); do
+                if helper_run artifacts-downloader --url "$base/dependencies" --id "$dep_id" --token "$helper_token" "${artifact_direct[@]}"; then
+                  downloaded=true
+                  break
+                fi
+              done
+              [[ "$downloaded" == true ]] || return 1
             done < <(jq -c '.dependencies[]?' "$scratch/config.json")
             sudo -n chown -hR "$job_user" "$workspace"
             sudo -n install -d -m 0700 -o "$job_user" "$workspace.tmp"
@@ -673,7 +911,8 @@ jobs:
             watchdog=$!
             result=0
             section_start step_script 'Executing "step_script" stage of the job script'
-            job_command "$scripts/main.sh" || result=$?
+            job_stage "$(jq -r '.script_timeout // 0' "$scratch/config.json")" step_script "$scripts/main.sh" || result=$?
+            if [[ -e "$scratch/stage-timed-out" ]]; then printf 'job_execution_timeout' > "$scratch/failure-reason"; fi
             section_end
             if [[ -e "$scratch/timed-out" ]]; then
               result=124
@@ -681,11 +920,20 @@ jobs:
               if (( result == 0 )); then after="$scripts/after-success.sh"; else after="$scripts/after-failure.sh"; fi
               if [[ -s "$after" ]]; then
                 section_start after_script 'Running after_script'
-                job_command "$after" || echo 'WARNING: after_script failed, but job will continue unaffected'
+                after_result=0
+                job_stage "$(jq -r '.after_script_timeout // 300' "$scratch/config.json")" after_script "$after" || after_result=$?
+                if (( after_result != 0 )); then
+                  if [[ "$(jq -r 'if has("after_script_ignore_errors") then .after_script_ignore_errors else true end' "$scratch/config.json")" == true ]]; then
+                    echo 'WARNING: after_script failed, but job will continue unaffected'
+                  elif (( result == 0 )); then
+                    result=$after_result
+                    if [[ -e "$scratch/stage-timed-out" ]]; then printf 'job_execution_timeout' > "$scratch/failure-reason"; fi
+                  fi
+                fi
                 section_end
               fi
             fi
-            if [[ -e "$scratch/timed-out" ]]; then result=124; fi
+            if [[ -e "$scratch/timed-out" ]]; then result=124; printf 'job_execution_timeout' > "$scratch/failure-reason"; fi
             kill "$watchdog" 2>/dev/null || true
             sudo -n pkill -KILL -u "$job_user" 2>/dev/null || true
             sudo -n chown -hR "$runner_user" "$workspace"
@@ -727,17 +975,48 @@ jobs:
           marker="$(openssl rand -hex 32)"
           printf '::stop-commands::%s\n' "$marker"
           offset=0
-          next_heartbeat=$SECONDS
-          while kill -0 "$pid" 2>/dev/null || (( offset < $(size_of "$log") )); do
-            dd if="$log" of="$scratch/chunk" bs=1 skip="$offset" count=65536 2>/dev/null
-            size="$(size_of "$scratch/chunk")"
-            if (( size > 0 )); then
-              "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" -H "Content-Type: application/octet-stream" --data-binary @"$scratch/chunk" "$base/trace" -o "$scratch/masked"
+          trace_incomplete=false
+          trace_request=(curl --fail --silent --show-error --max-time 45 --retry 3 --retry-delay 2 --retry-connrefused)
+          send_trace() {
+            local file="$1" final="$2" status
+            local final_header=()
+            if [[ "$final" == true ]]; then final_header=(-H 'X-Foreman-Final: true'); fi
+            if status="$("${trace_request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" \
+              "${final_header[@]}" -H 'Content-Type: application/octet-stream' --data-binary @"$file" \
+              "$base/trace" -o "$scratch/masked" -w '%{http_code}')"; then
               cat "$scratch/masked"
-              offset=$((offset+size))
-            else sleep 2; fi
+              return 0
+            fi
+            case "$status" in 401|409) return 2 ;; esac
+            echo 'WARNING: Trace delivery could not be confirmed; the job will continue'
+            trace_incomplete=true
+            return 1
+          }
+          check_heartbeat() {
+            local status
+            if status="$("${trace_request[@]}" "${auth[@]}" -X POST "$base/heartbeat" -o /dev/null -w '%{http_code}')"; then return 0; fi
+            case "$status" in 401|409) return 2 ;; esac
+            return 0
+          }
+          next_heartbeat=$SECONDS
+          while kill -0 "$pid" 2>/dev/null || { [[ "$trace_incomplete" == false ]] && (( offset < $(size_of "$log") )); }; do
+            if [[ "$trace_incomplete" == true ]]; then
+              sleep 2
+            else
+              dd if="$log" of="$scratch/chunk" bs=1 skip="$offset" count=65536 2>/dev/null
+              size="$(size_of "$scratch/chunk")"
+              if (( size > 0 )); then
+                if send_trace "$scratch/chunk" false; then
+                  offset=$((offset + size))
+                elif (( $? == 2 )); then
+                  exit 1
+                fi
+              else
+                sleep 2
+              fi
+            fi
             if (( SECONDS >= next_heartbeat )); then
-              "${request[@]}" "${auth[@]}" -X POST "$base/heartbeat" -o /dev/null
+              if ! check_heartbeat; then exit 1; fi
               next_heartbeat=$((SECONDS+15))
             fi
           done
@@ -751,10 +1030,13 @@ jobs:
             section_end
             if (( exit_code == 0 )); then printf '\033[32;1mJob succeeded\033[0m\n'; else printf '\033[31;1mERROR: Job failed: exit code %s\033[0m\n' "$exit_code"; fi
           } > "$scratch/final-trace"
-          "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" -H 'X-Foreman-Final: true' -H 'Content-Type: application/octet-stream' --data-binary @"$scratch/final-trace" "$base/trace" -o "$scratch/masked"
-          cat "$scratch/masked"
+          if [[ "$trace_incomplete" == false ]]; then
+            if send_trace "$scratch/final-trace" true; then :; elif (( $? == 2 )); then exit 1; fi
+          fi
           printf '\n::%s::\n' "$marker"
-          "${request[@]}" "${auth[@]}" -X POST -H 'Content-Type: application/json' --data "$(jq -nc --argjson code "$exit_code" '{exit_code:$code}')" "$base/finish" -o /dev/null
+          failure_reason=""
+          if [[ -f "$scratch/failure-reason" ]]; then failure_reason="$(cat "$scratch/failure-reason")"; fi
+          "${request[@]}" "${auth[@]}" -X POST -H 'Content-Type: application/json' --data "$(jq -nc --argjson code "$exit_code" --arg reason "$failure_reason" --argjson incomplete "$trace_incomplete" '{exit_code:$code,failure_reason:$reason,trace_incomplete:$incomplete}')" "$base/finish" -o /dev/null
           exit "$exit_code"
 
   windows-shell:
@@ -840,6 +1122,12 @@ jobs:
             $helperHeaders = @{Authorization="Bearer $($auth.helper_token)"}
             Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN, Env:ACTIONS_ID_TOKEN_REQUEST_URL -ErrorAction SilentlyContinue
             $config = Invoke-RestMethod -Uri "$base/config" -Headers $headers
+            # Prevent post-job archive helpers from executing repository-controlled Git hooks.
+            $env:GIT_CONFIG_COUNT = '2'
+            $env:GIT_CONFIG_KEY_0 = 'core.fsmonitor'
+            $env:GIT_CONFIG_VALUE_0 = 'false'
+            $env:GIT_CONFIG_KEY_1 = 'core.hooksPath'
+            $env:GIT_CONFIG_VALUE_1 = 'NUL'
             if ($config.executor -ne 'windows' -or $config.workspace -ne $workspace) { throw 'Executor mismatch' }
             foreach ($stage in @('script','after-success','after-failure')) {
               $query = switch ($stage) {
@@ -848,6 +1136,14 @@ jobs:
                 'after-failure' { 'stage=after_script&status=failed' }
               }
               Invoke-WebRequest -Uri "$base/script?$query" -Headers $headers -OutFile "$scripts/$stage.ps1"
+            }
+            if ($config.use_step_runner) {
+              $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+              if ($arch -in @('X64','Arm64')) { $stepBinary = 'step-runner-windows-amd64.exe'; $stepSha = '1cc6906383f748bc694dc927855f163ce93fbd0bd9050df14b0740167071ce7d' }
+              elseif ($arch -eq 'X86') { $stepBinary = 'step-runner-windows-386.exe'; $stepSha = 'cc2162dd3eb36e609f676f1d8669dc937e354f9c1e6d9cf0744fad8c1bb651e1' }
+              else { throw 'Unsupported Step Runner architecture' }
+              Invoke-WebRequest -Uri "https://gitlab.com/api/v4/projects/52469398/packages/generic/step-runner/v0.46.0/$stepBinary" -OutFile "$scripts/step-runner.exe"
+              if ((Get-FileHash "$scripts/step-runner.exe" -Algorithm SHA256).Hash -ne $stepSha) { throw 'Step Runner checksum mismatch' }
             }
             if (@($config.caches | Where-Object { $_ }).Count + @($config.artifacts | Where-Object { $_ }).Count + @($config.dependencies | Where-Object { $_ }).Count -gt 0) {
               $arch, $sha = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
@@ -860,11 +1156,14 @@ jobs:
               if ((Get-FileHash $helper -Algorithm SHA256).Hash -ne $sha) { throw 'Runner checksum mismatch' }
             }
             $script:offset = 0L
+            $script:traceIncomplete = $false
             $script:nextHeartbeat = [DateTime]::UtcNow
             $deadline = [DateTime]::UtcNow.AddSeconds($config.timeout)
+            $script:jobTimedOut = $false
             $marker = [guid]::NewGuid().ToString('N')
             Write-Output "::stop-commands::$marker"
             function Send-Trace($Path, [ref]$position, [switch]$Flush) {
+              if ($script:traceIncomplete) { return }
               $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
               try {
                 $buffer = [byte[]]::new(65536)
@@ -884,7 +1183,14 @@ jobs:
                   [IO.File]::WriteAllBytes("$scratch/chunk", $chunk)
                   $traceHeaders = $headers.Clone()
                   $traceHeaders['X-Foreman-Offset'] = [string]$script:offset
-                  Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $traceHeaders -ContentType 'application/octet-stream' -InFile "$scratch/chunk" -OutFile "$scratch/masked" -MaximumRetryCount 3 -RetryIntervalSec 2
+                  try {
+                    Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $traceHeaders -ContentType 'application/octet-stream' -InFile "$scratch/chunk" -OutFile "$scratch/masked" -MaximumRetryCount 3 -RetryIntervalSec 2
+                  } catch {
+                    if ([int]$_.Exception.Response.StatusCode -in @(401,409)) { throw }
+                    $script:traceIncomplete = $true
+                    [Console]::WriteLine('WARNING: Trace delivery could not be confirmed; the job will continue')
+                    return
+                  }
                   [Console]::Write([IO.File]::ReadAllText("$scratch/masked"))
                   $position.Value += $count
                   $script:offset += $count
@@ -911,7 +1217,7 @@ jobs:
             $script:traceReady = $true
             Push-Location $workspace
             try {
-              Write-TraceText "Running with Foreman 3.0`n  on GitHub Actions $env:RUNNER_OS $env:RUNNER_ARCH`n"
+              Write-TraceText "Running with Foreman 3.0`n  on GitHub Actions $env:RUNNER_OS $env:RUNNER_ARCH`n  Workflow run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID`n"
               Start-TraceSection prepare_executor 'Preparing the "shell" executor'
               Write-TraceText "Using Shell (pwsh) executor on Windows...`n"
               Start-TraceSection prepare_script 'Preparing environment'
@@ -919,31 +1225,61 @@ jobs:
               Start-TraceSection get_sources 'Getting source from Git repository'
               if ($config.git_strategy -in @('fetch','clone')) {
                 if ($config.depth -gt 0) { Write-TraceText "Fetching changes with git depth set to $($config.depth)...`n" } else { Write-TraceText "Fetching changes...`n" }
-                Native git @('init','--quiet')
-                Native git @('remote','add','origin',$config.repository)
                 $basic = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("gitlab-ci-token:$($config.job_token)"))
                 $origin = $config.gitlab_origin ?? ([uri]$config.repository).GetLeftPart([System.UriPartial]::Authority)
                 $gitOptions = @('-c',"http.$origin/.extraHeader=Authorization: Basic $basic",'-c','http.followRedirects=false','-c','credential.helper=','-c','protocol.file.allow=never','-c','protocol.ext.allow=never','-c','protocol.ssh.allow=never','-c','protocol.git.allow=never')
                 if ($config.submodule_force_https) {
                   $gitOptions += @('-c',"url.$origin/.insteadOf=git@$($config.gitlab_host):",'-c',"url.$origin/.insteadOf=ssh://git@$($config.gitlab_host)/",'-c',"url.$origin/.insteadOf=git://$($config.gitlab_host)/")
                 }
-                $fetch = $gitOptions + @('fetch','--quiet','--no-tags')
+                $fetch = $gitOptions + @('fetch')
                 if ($config.depth -gt 0) { $fetch += @('--depth',[string]$config.depth) }
+                $fetch += @($config.fetch_flags ?? @('--no-tags','--quiet'))
                 $refs = @($config.refspecs | Where-Object { $_ })
                 if ($refs.Count -eq 0) { $refs = @($config.sha) }
                 $env:GIT_TERMINAL_PROMPT = '0'
-                Native git ($fetch + @('origin') + $refs)
+                $objectFormat = $config.object_format ?? 'sha1'
+                if ($config.native_clone -and ((& git --version) -match '(\d+\.\d+)') -and ([version]$Matches[1] -ge [version]'2.49')) {
+                  $cloneArgs = @('clone','--no-checkout','--origin','origin','--revision',$config.sha)
+                  if ($config.depth -gt 0) { $cloneArgs += @('--depth',[string]$config.depth) }
+                  $cloneArgs += @($config.clone_flags | Where-Object { $_ })
+                  Write-TraceText "Cloning repository for $($config.sha.Substring(0, 8))...`n"
+                  $env:GIT_LFS_SKIP_SMUDGE = '1'
+                  Native git ($gitOptions + @('-c',"init.defaultObjectFormat=$objectFormat") + $cloneArgs + @($config.repository,$workspace))
+                  Remove-Item Env:GIT_LFS_SKIP_SMUDGE -ErrorAction SilentlyContinue
+                  Native git @('config','remote.origin.fetch','+refs/heads/*:refs/remotes/origin/*')
+                } else {
+                  Native git @('init','--quiet',"--object-format=$objectFormat")
+                  Native git @('remote','add','origin',$config.repository)
+                }
+                Native git ($fetch + @('--no-recurse-submodules','origin') + $refs)
                 if ($config.checkout -ne $false) {
                   Write-TraceText "Checking out $($config.sha.Substring(0, 8)) as detached HEAD...`n"
-                  $env:GIT_LFS_SKIP_SMUDGE = if ($config.lfs_skip_smudge) { '1' } else { '0' }
+                  $lfsFlags = @($config.lfs_pull_flags | Where-Object { $_ })
+                  $lfsPull = !$config.lfs_skip_smudge -and $lfsFlags.Count -gt 0
+                  $env:GIT_LFS_SKIP_SMUDGE = if ($config.lfs_skip_smudge -or $lfsPull) { '1' } else { '0' }
                   Native git ($gitOptions + @('checkout','--quiet','--detach',$config.sha))
                   if ($config.submodule_strategy -in @('normal','recursive')) {
                     $submoduleArgs = @('submodule','update','--init','--jobs','4')
                     if ($config.submodule_strategy -eq 'recursive') { $submoduleArgs += '--recursive' }
                     if ($config.submodule_depth -gt 0) { $submoduleArgs += @('--depth',[string]$config.submodule_depth) }
+                    $submoduleArgs += @($config.submodule_flags | Where-Object { $_ })
                     Native git ($gitOptions + $submoduleArgs + @('--') + @($config.submodule_paths | Where-Object { $_ }))
                   }
                   Remove-Item Env:GIT_LFS_SKIP_SMUDGE -ErrorAction SilentlyContinue
+                  if ($lfsPull) {
+                    Write-TraceText "Downloading Git LFS objects...`n"
+                    Native git ($gitOptions + @('lfs','pull') + $lfsFlags + @('origin'))
+                    if ($config.submodule_strategy -in @('normal','recursive')) {
+                      $submodulePaths = & git @gitOptions submodule foreach --quiet --recursive 'printf "%s" "$displaypath" | base64 | tr -d "\n"; printf "\n"'
+                      if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate Git LFS submodules' }
+                      $workspaceRoot = [IO.Path]::GetFullPath($workspace).TrimEnd([char[]]@('\','/')) + [IO.Path]::DirectorySeparatorChar
+                      foreach ($encodedPath in $submodulePaths) {
+                        $submodulePath = [IO.Path]::GetFullPath((Join-Path $workspace ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedPath)))))
+                        if (!$submodulePath.StartsWith($workspaceRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid submodule directory' }
+                        Native git (@('-C',$submodulePath) + $gitOptions + @('lfs','pull') + $lfsFlags + @('origin'))
+                      }
+                    }
+                  }
                 }
                 Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
                 Remove-Variable basic,gitOptions,fetch
@@ -969,10 +1305,23 @@ jobs:
               if (@($config.dependencies | Where-Object { $_ }).Count -gt 0) { Start-TraceSection download_artifacts 'Downloading artifacts' }
               foreach ($dependency in $config.dependencies) {
                 Write-TraceText "Downloading artifacts for job $($dependency.id)...`n"
-                Native $helper @('artifacts-downloader','--url',"$base/dependencies",'--id',[string]$dependency.id,'--token',$auth.helper_token)
+                $downloadArgs = @('artifacts-downloader','--url',"$base/dependencies",'--id',[string]$dependency.id,'--token',$auth.helper_token)
+                if ($config.artifact_direct_download ?? $true) { $downloadArgs += '--direct-download' }
+                $attempts = $config.artifact_download_attempts ?? 1
+                for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+                  try { Native $helper $downloadArgs; break }
+                  catch { if ($attempt -eq $attempts) { throw } }
+                }
               }
               Native icacls.exe @($workspace, '/grant:r', "*${sid}:(OI)(CI)M", '/T', '/Q')
               function Run-Stage($Stage) {
+                $script:stageTimedOut = $false
+                $stageTimeout = if ($Stage -eq 'script') { $config.script_timeout ?? 0 } else { $config.after_script_timeout ?? 300 }
+                $stageDeadline = $deadline
+                if ($stageTimeout -gt 0) {
+                  $candidate = [DateTime]::UtcNow.AddSeconds($stageTimeout)
+                  if ($candidate -lt $deadline) { $stageDeadline = $candidate }
+                }
                 $out = "$scratch/$Stage.out"
                 $err = "$scratch/$Stage.err"
                 $exe = (Get-Command pwsh).Source
@@ -982,15 +1331,19 @@ jobs:
                   Send-Trace $out ([ref]$outPosition)
                   Send-Trace $err ([ref]$errPosition)
                   if ([DateTime]::UtcNow -ge $script:nextHeartbeat) {
-                    Invoke-RestMethod -Method Post -Uri "$base/heartbeat" -Headers $headers | Out-Null
+                    try { Invoke-RestMethod -Method Post -Uri "$base/heartbeat" -Headers $headers | Out-Null }
+                    catch { if ([int]$_.Exception.Response.StatusCode -in @(401,409)) { throw } }
                     $script:nextHeartbeat = [DateTime]::UtcNow.AddSeconds(15)
                   }
-                  if ([DateTime]::UtcNow -ge $deadline) {
+                  if ([DateTime]::UtcNow -ge $stageDeadline) {
+                    $script:stageTimedOut = $true
                     Stop-BuildProcesses
                     $proc.WaitForExit(5000) | Out-Null
                     Send-Trace $out ([ref]$outPosition) -Flush
                     Send-Trace $err ([ref]$errPosition) -Flush
-                    Write-TraceText "ERROR: Job execution exceeded the job timeout`n"
+                    $script:jobTimedOut = [DateTime]::UtcNow -ge $deadline
+                    if ($script:jobTimedOut) { Write-TraceText "ERROR: Job execution exceeded the job timeout`n" }
+                    else { Write-TraceText "ERROR: $Stage exceeded its $stageTimeout-second timeout`n" }
                     return 124
                   }
                   Start-Sleep -Seconds 2
@@ -1003,14 +1356,24 @@ jobs:
               }
               Start-TraceSection step_script 'Executing "step_script" stage of the job script'
               $result = Run-Stage script
+              $failureReason = if ($script:stageTimedOut) { 'job_execution_timeout' } else { '' }
               Stop-TraceSection
-              if ($result -eq 0) { $outcome = 'on_success'; $statusLabel = 'successful'; $cacheSection = 'archive_cache'; $after = 'after-success' }
-              else { $outcome = 'on_failure'; $statusLabel = 'failed'; $cacheSection = 'archive_cache_on_failure'; $after = 'after-failure' }
-              if ($result -ne 124 -and (Get-Item "$scripts/$after.ps1").Length -gt 0) {
+              if ($result -eq 0) { $after = 'after-success' } else { $after = 'after-failure' }
+              if (!$script:jobTimedOut -and (Get-Item "$scripts/$after.ps1").Length -gt 0) {
                 Start-TraceSection after_script 'Running after_script'
-                if ((Run-Stage $after) -ne 0) { Write-TraceText "WARNING: after_script failed, but job will continue unaffected`n" }
+                $afterResult = Run-Stage $after
+                if ($afterResult -ne 0) {
+                  if ($config.after_script_ignore_errors ?? $true) { Write-TraceText "WARNING: after_script failed, but job will continue unaffected`n" }
+                  elseif ($result -eq 0) {
+                    $result = $afterResult
+                    if ($script:stageTimedOut) { $failureReason = 'job_execution_timeout' }
+                  }
+                }
                 Stop-TraceSection
               }
+              if ($script:jobTimedOut) { $result = 124; $failureReason = 'job_execution_timeout' }
+              if ($result -eq 0) { $outcome = 'on_success'; $statusLabel = 'successful'; $cacheSection = 'archive_cache' }
+              else { $outcome = 'on_failure'; $statusLabel = 'failed'; $cacheSection = 'archive_cache_on_failure' }
               Stop-BuildProcesses
               Stop-TraceSection
               if (@($config.caches | Where-Object { $_.push -and $_.$outcome }).Count -gt 0) { Start-TraceSection $cacheSection "Saving cache for $statusLabel job" }
@@ -1039,6 +1402,7 @@ jobs:
               }
             } catch {
               $result = 1
+              $failureReason = ''
               $message = $_.Exception.Message.Replace($auth.token, '[MASKED]').Replace($auth.helper_token, '[MASKED]')
               Write-TraceText "ERROR: $message`n"
             } finally { Pop-Location }
@@ -1054,11 +1418,19 @@ jobs:
             $finalHeaders = $headers.Clone()
             $finalHeaders['X-Foreman-Offset'] = [string]$script:offset
             $finalHeaders['X-Foreman-Final'] = 'true'
-            Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $finalHeaders -ContentType 'application/octet-stream' -InFile "$scratch/final-trace" -OutFile "$scratch/masked" -MaximumRetryCount 3 -RetryIntervalSec 2
-            [Console]::Write([IO.File]::ReadAllText("$scratch/masked"))
+            if (!$script:traceIncomplete) {
+              try {
+                Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $finalHeaders -ContentType 'application/octet-stream' -InFile "$scratch/final-trace" -OutFile "$scratch/masked" -MaximumRetryCount 3 -RetryIntervalSec 2
+                [Console]::Write([IO.File]::ReadAllText("$scratch/masked"))
+              } catch {
+                if ([int]$_.Exception.Response.StatusCode -in @(401,409)) { throw }
+                $script:traceIncomplete = $true
+                [Console]::WriteLine('WARNING: Final trace delivery could not be confirmed; sending job status')
+              }
+            }
             $script:traceReady = $false
             Write-Output "`n::${marker}::"
-            Invoke-RestMethod -Method Post -Uri "$base/finish" -Headers $headers -ContentType 'application/json' -Body (@{exit_code=$result} | ConvertTo-Json -Compress) -MaximumRetryCount 3 -RetryIntervalSec 2 | Out-Null
+            Invoke-RestMethod -Method Post -Uri "$base/finish" -Headers $headers -ContentType 'application/json' -Body (@{exit_code=$result;failure_reason=$failureReason;trace_incomplete=$script:traceIncomplete} | ConvertTo-Json -Compress) -MaximumRetryCount 3 -RetryIntervalSec 2 | Out-Null
             exit $result
           } finally {
             if ($created) { Stop-BuildProcesses; Remove-LocalUser -Name $username -ErrorAction SilentlyContinue }

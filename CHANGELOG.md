@@ -24,3 +24,6 @@
 - Fixed live trace fragmentation by buffering incomplete lines and UTF-8 characters while preserving secret masking and bounded long-line streaming.
 - Added GitLab-compatible timed log sections for all executors, explicit job outcomes, cache and artifact transfer messages, and recorded system failure and timeout traces before coordinator finalization.
 - Enabled GitLab Secret Detection, Advanced SAST, and SBOM-based dependency and license scanning in Foreman's branch and merge request pipelines.
+- Added typed job inputs, GitLab Functions through the verified Step Runner compatibility CLI, Docker platform and user options, service health-check ports and debug logs, SHA-256 repositories, native Git clone and safe extra Git flags, and configurable after-script error handling.
+- Added Git LFS pull filters, separate script and after-script timeouts with GitLab timeout failure classification, and GitHub Actions workflow run URLs in job traces.
+- Improved trace resilience with log truncation, final status delivery after trace failures, and direct artifact dependency downloads with upstream retry settings and enforced download size limits.

@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
@@ -66,6 +67,9 @@ type CachePlan struct {
 type ServicePlan struct {
 	PullPolicies []string `json:"pull_policies"`
 	Image        string   `json:"image"`
+	Platform     string   `json:"platform"`
+	User         string   `json:"user"`
+	HealthPort   int      `json:"health_port"`
 	Aliases      []string `json:"aliases"`
 	Entrypoint   []string `json:"entrypoint"`
 	Command      []string `json:"command"`
@@ -231,6 +235,10 @@ func ServicePlans(job *spec.Job) ([]ServicePlan, error) {
 		if !imageName.MatchString(name) {
 			return nil, fmt.Errorf("unsupported service image")
 		}
+		platform, user, err := dockerOptions(image, vars)
+		if err != nil {
+			return nil, err
+		}
 		aliases := append(slices.Clone(services.SplitNameAndVersion(name).Aliases), strings.Fields(strings.ReplaceAll(vars.ExpandValue(image.Alias), ",", " "))...)
 		out := make([]string, 0, len(aliases))
 		for _, alias := range aliases {
@@ -242,7 +250,15 @@ func ServicePlans(job *spec.Job) ([]ServicePlan, error) {
 			}
 		}
 		env := make([]string, 0)
-		for _, v := range build.GetServiceVariables(image) {
+		serviceVars := build.GetServiceVariables(image)
+		healthPort := 0
+		if value := serviceVars.Value("HEALTHCHECK_TCP_PORT"); value != "" {
+			healthPort, err = strconv.Atoi(value)
+			if err != nil || healthPort < 1 || healthPort > 65535 {
+				return nil, fmt.Errorf("invalid_service_healthcheck_port")
+			}
+		}
+		for _, v := range serviceVars {
 			if !variableName.MatchString(v.Key) || strings.IndexByte(v.Value, 0) >= 0 {
 				return nil, fmt.Errorf("invalid service variable")
 			}
@@ -255,7 +271,7 @@ func ServicePlans(job *spec.Job) ([]ServicePlan, error) {
 		if err != nil {
 			return nil, err
 		}
-		plans = append(plans, ServicePlan{Image: name, PullPolicies: pull, Aliases: out, Entrypoint: image.Entrypoint, Command: image.Command, Env: env})
+		plans = append(plans, ServicePlan{Image: name, Platform: platform, User: user, HealthPort: healthPort, PullPolicies: pull, Aliases: out, Entrypoint: image.Entrypoint, Command: image.Command, Env: env})
 	}
 	return plans, nil
 }
@@ -268,8 +284,12 @@ func (c *Coordinator) UploadArtifact(job *spec.Job, plan ArtifactPlan, filename,
 	return state, err
 }
 
-func (c *Coordinator) DownloadArtifact(dependency spec.Dependency, dest io.WriteCloser) common.DownloadState {
-	return c.transferClient.DownloadArtifacts(common.JobCredentials{ID: dependency.ID, Token: dependency.Token, URL: c.config.URL}, dest, nil)
+func ArtifactDirectDownload(job *spec.Job, workspace, executor string) bool {
+	return jobBuildFor(job, workspace, executor).Settings().ArtifactDirectDownload
+}
+
+func (c *Coordinator) DownloadArtifact(dependency spec.Dependency, dest io.WriteCloser, directDownload *bool) common.DownloadState {
+	return c.transferClient.DownloadArtifacts(common.JobCredentials{ID: dependency.ID, Token: dependency.Token, URL: c.config.URL}, dest, directDownload)
 }
 
 func normalizePullPolicies(policies []spec.PullPolicy) ([]string, error) {

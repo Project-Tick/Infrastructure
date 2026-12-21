@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -87,6 +88,9 @@ func (w *executionWorker) Work(ctx context.Context, task *river.Job[ExecutionArg
 		if rec.ExitCode.Int32 != 0 {
 			state = common.Failed
 			reason = common.ScriptFailure
+			if rec.FailureReason == string(common.JobExecutionTimeout) {
+				reason = common.JobExecutionTimeout
+			}
 			finalState = "failed"
 		}
 		result := m.coordinator.Finish(job, state, reason, int(rec.ExitCode.Int32), traceOutput(rec))
@@ -233,19 +237,21 @@ func (m *Manager) fail(ctx context.Context, rec database.Execution, job *spec.Jo
 			return m.finish(ctx, rec, "canceled", "gitlab_canceled")
 		}
 		if (patch.State != common.PatchSucceeded && patch.State != common.PatchRangeMismatch) || int64(patch.SentOffset) != end {
-			return m.reconcileTerminal(ctx, rec, job, "GitLab did not acknowledge the failure trace")
+			slog.Warn("Could not confirm the failure trace; sending final job status", "job", job.ID)
+			rec.TraceFinalized = false
+		} else {
+			crc := int64(crc32.Update(uint32(rec.TraceCrc), crc32.IEEETable, body))
+			count, err := m.queries.FinalizeFailedExecutionTrace(ctx, database.FinalizeFailedExecutionTraceParams{
+				ID: rec.ID, FailureReason: reason, PreviousOffset: rec.TraceOffset, OutputOffset: end, Crc: crc,
+			})
+			if err != nil {
+				return err
+			}
+			if count != 1 {
+				return fmt.Errorf("execution trace changed")
+			}
+			rec.TraceOffset, rec.TraceCrc, rec.TraceFinalized = end, crc, true
 		}
-		crc := int64(crc32.Update(uint32(rec.TraceCrc), crc32.IEEETable, body))
-		count, err := m.queries.FinalizeFailedExecutionTrace(ctx, database.FinalizeFailedExecutionTraceParams{
-			ID: rec.ID, FailureReason: reason, PreviousOffset: rec.TraceOffset, OutputOffset: end, Crc: crc,
-		})
-		if err != nil {
-			return err
-		}
-		if count != 1 {
-			return fmt.Errorf("execution trace changed")
-		}
-		rec.TraceOffset, rec.TraceCrc = end, crc
 	}
 	result := m.coordinator.Finish(job, common.Failed, failureReason, exitCode, traceOutput(rec))
 	if result.CancelRequested {
@@ -261,6 +267,9 @@ func (m *Manager) fail(ctx context.Context, rec database.Execution, job *spec.Jo
 }
 
 func traceOutput(rec database.Execution) common.JobTraceOutput {
+	if !rec.TraceFinalized {
+		return common.JobTraceOutput{}
+	}
 	return common.JobTraceOutput{Checksum: fmt.Sprintf("crc32:%08x", uint32(rec.TraceCrc)), Bytesize: int(rec.TraceOffset)}
 }
 
