@@ -1,0 +1,130 @@
+stages: [build, package, deploy]
+
+default:
+  tags: [foreman]
+
+variables:
+  FOREMAN_RUNNER: ubuntu-latest
+
+build:
+  stage: build
+  image: node:22-bookworm
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+  variables:
+    POSTGRES_DB: foreman_test
+    POSTGRES_USER: foreman
+    POSTGRES_PASSWORD: foreman-ci-test
+    FOREMAN_TEST_DATABASE_URL: postgresql://foreman:foreman-ci-test@postgres:5432/foreman_test?sslmode=disable
+    GOMODCACHE: "$CI_PROJECT_DIR/.cache/go-mod"
+    GOCACHE: "$CI_PROJECT_DIR/.cache/go-build"
+    npm_config_cache: "$CI_PROJECT_DIR/.cache/npm"
+  cache:
+    key:
+      files: [go.sum, web/package-lock.json]
+    paths:
+      - .cache/go-mod/
+      - .cache/go-build/
+      - .cache/npm/
+  script:
+    - mkdir -p .toolchain
+    - curl --fail --location --silent --show-error https://go.dev/dl/go1.27.5.linux-amd64.tar.gz -o .toolchain/go.tar.gz
+    - echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  .toolchain/go.tar.gz" | sha256sum -c -
+    - tar -C .toolchain -xzf .toolchain/go.tar.gz
+    - export PATH="$CI_PROJECT_DIR/.toolchain/go/bin:$PATH"
+    - npm ci --prefix web
+    - npm run --prefix web build
+    - go test ./...
+    - go vet ./...
+    - mkdir -p bin
+    - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/foreman-linux-amd64 ./cmd/foreman
+    - command -v python3 >/dev/null || (apt-get update -qq && apt-get install -y --no-install-recommends python3)
+    - python3 packaging/omnibus/collect-licenses.py bin/license-bundle/third-party
+  artifacts:
+    paths:
+      - bin/foreman-linux-amd64
+      - bin/license-bundle/
+    expire_in: 7 days
+
+# Native runner checks are opt-in until their group/project registrations
+# are enabled. Each exercises the hosted shell and archive transfer.
+shell-smoke:
+  stage: build
+  tags: [foreman-shell]
+  when: manual
+  allow_failure: true
+  script:
+    - mkdir -p smoke
+    - printf '%s\n' 'Linux shell executor' > smoke/result.txt
+    - cat smoke/result.txt
+  cache:
+    key: foreman-linux-shell-smoke
+    paths: [smoke/]
+  artifacts:
+    paths: [smoke/result.txt]
+
+windows-smoke:
+  stage: build
+  tags: [foreman-win32]
+  when: manual
+  allow_failure: true
+  variables:
+    FOREMAN_RUNNER: windows-latest
+  script:
+    - New-Item -ItemType Directory -Path smoke -Force
+    - Set-Content -Path smoke/result.txt -Value "Windows shell executor"
+    - Get-Content smoke/result.txt
+  cache:
+    key: foreman-windows-shell-smoke
+    paths: [smoke/]
+  artifacts:
+    paths: [smoke/result.txt]
+
+macos-smoke:
+  stage: build
+  tags: [foreman-osx]
+  when: manual
+  allow_failure: true
+  variables:
+    FOREMAN_RUNNER: macos-latest
+  script:
+    - mkdir -p smoke
+    - printf '%s\n' 'macOS shell executor' > smoke/result.txt
+    - cat smoke/result.txt
+  cache:
+    key: foreman-macos-shell-smoke
+    paths: [smoke/]
+  artifacts:
+    paths: [smoke/result.txt]
+
+package:
+  stage: package
+  when: manual
+  allow_failure: true
+  image: quay.io/centos/centos:stream10
+  needs:
+    - job: build
+      artifacts: true
+  script:
+    - dnf --enablerepo=crb install -y rpm-build systemd-rpm-macros tar gzip findutils git ruby ruby-devel rubygems gcc gcc-c++ make patch autoconf automake bison flex libtool perl python3 python3-devel xz bzip2 which diffutils redhat-rpm-config openssl-devel libyaml-devel zlib-devel libffi-devel gmp-devel libxcrypt-devel libarchive-devel curl
+    - packaging/omnibus/build.sh bin/foreman-linux-amd64 bin/license-bundle "$CI_PIPELINE_IID"
+    - rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE}\n' bin/rpm/foreman-*.rpm
+  artifacts:
+    paths: [bin/rpm/]
+    expire_in: 30 days
+
+pages:
+  stage: deploy
+  image: alpine:3.23
+  needs:
+    - job: build
+      artifacts: false
+  script:
+    - mkdir -p public
+    - printf '%s\n' '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Foreman CI</title></head><body><main><h1>Foreman 3</h1><p>GitLab Pages published by Foreman CI.</p><ul><li><a href="architecture.md">Architecture</a></li><li><a href="openapi.yaml">OpenAPI</a></li></ul></main></body></html>' > public/index.html
+    - cp docs/architecture.md docs/openapi.yaml public/
+  pages:
+    publish: public
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
