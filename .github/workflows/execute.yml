@@ -295,7 +295,14 @@ jobs:
               [[ "$(jq -r .untracked <<< "$cache")" != true ]] || args+=(--untracked)
               rm -f "$scratch/cache/$idx.zip"
               if helper_run "${args[@]}" && [[ -f "$scratch/cache/$idx.zip" ]]; then
-                "${transfer[@]}" -H "Authorization: Bearer $helper_token" -X PUT --data-binary @"$scratch/cache/$idx.zip" "$base/cache/$idx/0" >/dev/null || echo "WARNING: cache upload failed"
+                # The root-owned helper creates the archive with mode 0600.
+                # Transfer ownership to the trusted host process before upload.
+                if sudo -n chown "$(id -u):$(id -g)" "$scratch/cache/$idx.zip" &&
+                  "${transfer[@]}" -H "Authorization: Bearer $helper_token" -X PUT --data-binary @"$scratch/cache/$idx.zip" "$base/cache/$idx/0" >/dev/null; then
+                  echo "Cache uploaded"
+                else
+                  echo "WARNING: cache upload failed"
+                fi
               fi
             done < <(jq -c '.caches[]?' "$scratch/config.json")
 

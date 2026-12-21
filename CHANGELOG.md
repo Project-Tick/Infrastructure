@@ -19,3 +19,5 @@
 - Accelerated job slot filling, independent recovery, image preparation, service startup and cache restoration, and added upstream archive compression controls.
 - Added normal and recursive submodule checkout, scoped Git authentication, checkout and LFS controls, and opt-in privileged Docker services.
 - Added native systemd binary updates from successful protected-branch pipelines with readiness verification and rollback.
+- Fixed Docker executor cache uploads by transferring ownership of private helper archives to the hosted worker before upload.
+- Enabled GitLab Secret Detection, Advanced SAST, and SBOM-based dependency and license scanning in Foreman's branch and merge request pipelines.

@@ -1,13 +1,32 @@
-stages: [build, package, deploy]
+stages: [build, test, package, deploy]
+
+include:
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+  - template: Jobs/SAST.gitlab-ci.yml
+  - template: Jobs/Dependency-Scanning.v2.gitlab-ci.yml
+    inputs:
+      max_scan_depth: 4
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH || $CI_COMMIT_TAG'
 
 default:
   tags: [foreman]
 
 variables:
   FOREMAN_RUNNER: ubuntu-latest
+  AST_ENABLE_MR_PIPELINES: "true"
+  GITLAB_ADVANCED_SAST_ENABLED: "true"
 
 build:
   stage: build
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH || $CI_COMMIT_TAG'
   image: node:22-bookworm
   services:
     - name: postgres:16-alpine
@@ -45,6 +64,7 @@ build:
     - npm run --prefix web build
     - go test ./...
     - go vet ./...
+    - go mod graph > go.graph
     - mkdir -p bin
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/foreman-linux-amd64 ./cmd/foreman
@@ -54,7 +74,16 @@ build:
     paths:
       - bin/foreman-linux-amd64
       - bin/license-bundle/
+      - go.graph
     expire_in: 7 days
+
+# Scan the source checkout without downloading generated binaries.
+sast:
+  dependencies: []
+
+# The SBOM analyzer consumes the Go graph plus the npm and Omnibus lockfiles.
+dependency-scanning:
+  dependencies: [build]
 
 # Native runner checks are opt-in until their group/project registrations
 # are enabled. Each exercises the hosted shell and archive transfer.

@@ -17,6 +17,10 @@ To log in, register a confidential GitLab OAuth application with the `read_user`
 
 Regenerate SQL queries with sqlc v1.31.1 using `make generate`. Run `go test ./...` for protocol and masking tests. The durable execution integration test uses an isolated PostgreSQL database via `FOREMAN_TEST_DATABASE_URL`.
 
+## CI security and compliance
+
+The Foreman pipeline runs GitLab Secret Detection, SAST (including Advanced SAST on Ultimate), and SBOM-based Dependency Scanning on branches and merge requests using the `foreman` Docker runner. The build exports `go.graph` for accurate Go dependency analysis, and the dependency scanner also discovers the npm and Omnibus lockfiles. GitLab receives security and CycloneDX reports for vulnerability and license management. Self-managed GitLab administrators must enable package metadata synchronization for the Go, npm, and RubyGems ecosystems. Configure compliance frameworks and merge request approval policies in GitLab to enforce security and license requirements. Scanner jobs retain their upstream failure policies.
+
 ## Production
 
 The GitLab project is `pt/infrastructure/foreman`. The production hostname is `builds.projecttick.org`; repository SSH is available at `ssh.gitlab.projecttick.org`.
