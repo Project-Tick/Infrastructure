@@ -1,0 +1,11 @@
+[Unit]
+Description=Install the successful Foreman CI RPM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/foreman-update
+StateDirectory=foreman-updater
+StateDirectoryMode=0700
+TimeoutStartSec=20min

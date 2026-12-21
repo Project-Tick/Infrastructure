@@ -9,8 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,6 +37,7 @@ type GitLab struct {
 	gitlabURL    string
 	secure       bool
 	adminUserIDs []int64
+	localPreview bool
 }
 
 func New(cfg config.Config, pool *pgxpool.Pool) *GitLab {
@@ -43,7 +47,7 @@ func New(cfg config.Config, pool *pgxpool.Pool) *GitLab {
 			ClientID:     cfg.GitLab.OAuthClientID,
 			ClientSecret: cfg.GitLab.OAuthClientSecret,
 			RedirectURL:  cfg.HTTP.BaseURL + "/auth/gitlab/callback",
-			Scopes:       []string{"read_user"},
+			Scopes:       []string{"read_user", "read_api"},
 			Endpoint: oauth2.Endpoint{
 				AuthURL:  cfg.GitLab.BaseURL + "/oauth/authorize",
 				TokenURL: cfg.GitLab.BaseURL + "/oauth/token",
@@ -117,14 +121,62 @@ func (g *GitLab) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 	defer response.Body.Close()
 	var user struct {
-		ID       int64  `json:"id"`
-		Username string `json:"username"`
-		Name     string `json:"name"`
-		State    string `json:"state"`
+		ID                 int64      `json:"id"`
+		Username           string     `json:"username"`
+		Name               string     `json:"name"`
+		State              string     `json:"state"`
+		Email              string     `json:"email"`
+		ConfirmedAt        *time.Time `json:"confirmed_at"`
+		PrivateCommitEmail string     `json:"private_commit_email"`
+		PublicEmail        string     `json:"public_email"`
+		CommitEmail        string     `json:"commit_email"`
 	}
 	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&user) != nil || user.ID <= 0 || user.Username == "" || user.State != "active" {
 		http.Error(w, "Unable to authenticate GitLab account", http.StatusUnauthorized)
 		return
+	}
+
+	// Record addresses confirmed by GitLab itself, including the generated
+	// private commit address. Never trust an address supplied by a form.
+	addresses := map[string]bool{}
+	addAddress := func(address string) {
+		address = strings.ToLower(strings.TrimSpace(address))
+		if strings.Contains(address, "@") {
+			addresses[address] = true
+		}
+	}
+	if user.ConfirmedAt != nil {
+		addAddress(user.Email)
+	}
+	addAddress(user.PrivateCommitEmail)
+	addAddress(user.PublicEmail)
+	// GitLab validates the selected commit address against verified emails or its generated alias.
+	if !strings.EqualFold(user.CommitEmail, user.Email) || user.ConfirmedAt != nil {
+		addAddress(user.CommitEmail)
+	}
+	for page := 1; page <= 100; page++ {
+		emailsResponse, err := g.oauth.Client(ctx, token).Get(g.gitlabURL + "/api/v4/user/emails?per_page=100&page=" + strconv.Itoa(page))
+		if err != nil {
+			break
+		}
+		var emails []struct {
+			Email       string     `json:"email"`
+			ConfirmedAt *time.Time `json:"confirmed_at"`
+		}
+		valid := emailsResponse.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(emailsResponse.Body, 1<<20)).Decode(&emails) == nil
+		next := emailsResponse.Header.Get("X-Next-Page")
+		emailsResponse.Body.Close()
+		if !valid {
+			break
+		}
+		for _, address := range emails {
+			if address.ConfirmedAt != nil {
+				addAddress(address.Email)
+			}
+		}
+		if next == "" {
+			break
+		}
 	}
 
 	session := randomToken()
@@ -148,6 +200,16 @@ func (g *GitLab) Callback(w http.ResponseWriter, r *http.Request) {
 	if err := q.UpsertUser(ctx, database.UpsertUserParams{GitlabID: user.ID, Username: user.Username, DisplayName: user.Name}); err != nil {
 		http.Error(w, "Unable to create session", http.StatusServiceUnavailable)
 		return
+	}
+	if err := q.DeleteVerifiedEmails(ctx, user.ID); err != nil {
+		http.Error(w, "Unable to create session", http.StatusServiceUnavailable)
+		return
+	}
+	for address := range addresses {
+		if err := q.AddVerifiedEmail(ctx, database.AddVerifiedEmailParams{GitlabID: user.ID, EmailHash: hashToken(address)}); err != nil {
+			http.Error(w, "Unable to create session", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if err := q.CreateSession(ctx, database.CreateSessionParams{TokenHash: hashToken(session), GitlabID: user.ID, ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(sessionLifetime), Valid: true}}); err != nil {
 		http.Error(w, "Unable to create session", http.StatusServiceUnavailable)
@@ -173,11 +235,49 @@ func (g *GitLab) CurrentUser(r *http.Request) (*database.GetSessionUserRow, erro
 	if err != nil {
 		return nil, err
 	}
+	if row.GitlabID < 0 && !g.localPreview {
+		return nil, nil
+	}
 	return &row, nil
 }
 
 func (g *GitLab) IsAdmin(user *database.GetSessionUserRow) bool {
-	return user != nil && slices.Contains(g.adminUserIDs, user.GitlabID)
+	return user != nil && ((g.localPreview && user.GitlabID == -1) || slices.Contains(g.adminUserIDs, user.GitlabID))
+}
+
+func (g *GitLab) EnableLocalPreview() { g.localPreview = true }
+
+func (g *GitLab) PreviewLogin(w http.ResponseWriter, r *http.Request) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	base, _ := url.Parse(g.baseURL)
+	if !g.localPreview || err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() || r.Host != base.Host ||
+		r.Header.Get("Origin") != g.baseURL || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-Host") != "" {
+		http.Error(w, "Local preview unavailable", http.StatusForbidden)
+		return
+	}
+	ctx := r.Context()
+	tx, err := g.pool.Begin(ctx)
+	if err != nil {
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer tx.Rollback(ctx)
+	q := g.queries.WithTx(tx)
+	if err := q.UpsertUser(ctx, database.UpsertUserParams{GitlabID: -1, Username: "local-preview", DisplayName: "Local preview"}); err != nil {
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	session := randomToken()
+	if err := q.CreateSession(ctx, database.CreateSessionParams{TokenHash: hashToken(session), GitlabID: -1, ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(sessionLifetime), Valid: true}}); err != nil {
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	g.cookie(w, sessionCookie, session, "/", int(sessionLifetime.Seconds()))
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (g *GitLab) Session(w http.ResponseWriter, r *http.Request) {
@@ -192,7 +292,8 @@ func (g *GitLab) Session(w http.ResponseWriter, r *http.Request) {
 		User            *database.GetSessionUserRow `json:"user"`
 		OAuthConfigured bool                        `json:"oauth_configured"`
 		Admin           bool                        `json:"admin"`
-	}{user, g.Configured(), g.IsAdmin(user)})
+		LocalPreview    bool                        `json:"local_preview"`
+	}{user, g.Configured(), g.IsAdmin(user), g.localPreview})
 }
 
 func (g *GitLab) Logout(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  0|remove|purge)
+    for executable in foreman foreman-ctl; do
+      if [ "$(readlink "/usr/bin/$executable" || :)" = "/opt/foreman/bin/$executable" ]; then
+        unlink "/usr/bin/$executable"
+      fi
+    done
+    for unit in foreman.service foreman-postgresql.service foreman-update.service foreman-update.timer; do
+      path="/etc/systemd/system/$unit"
+      if [ -f "$path" ] && grep -qx '# Managed by Foreman Omnibus' "$path"; then
+        unlink "$path"
+      fi
+    done
+    systemctl daemon-reload || :
+    ;;
+esac

@@ -11,6 +11,10 @@ import (
 func MaskedValues(job *spec.Job) []string {
 	values := append(job.Variables.Masked(), job.Variables.Expand().Masked()...)
 	values = append(values, job.Token, job.JobScopedRunnerToken)
+	for _, service := range job.Services {
+		values = append(values, service.Variables.Masked()...)
+		values = append(values, service.Variables.ExpandWith(job.Variables.Expand()).Masked()...)
+	}
 	for _, credential := range job.Credentials {
 		values = append(values, credential.Password)
 	}

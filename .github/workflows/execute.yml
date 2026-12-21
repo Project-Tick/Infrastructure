@@ -1,0 +1,763 @@
+name: Foreman execution
+run-name: Foreman ${{ inputs.execution_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      execution_id:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+      executor:
+        required: true
+        type: string
+      foreman_url:
+        required: true
+        type: string
+      oidc_audience:
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+
+jobs:
+  docker:
+    if: inputs.executor == 'docker'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      EXECUTION_ID: ${{ inputs.execution_id }}
+      FOREMAN_URL: ${{ inputs.foreman_url }}
+      OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+    steps:
+      - name: Execute GitLab job
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$EXECUTION_ID" =~ ^[A-Za-z0-9_-]{32}$ && "$FOREMAN_URL" == https://* ]]
+          base="$FOREMAN_URL/api/v1/executions/$EXECUTION_ID"
+          scratch="$(mktemp -d)"
+          container="foreman-$EXECUTION_ID"
+          cleanup() {
+            mapfile -t owned < <(docker ps -aq --filter "label=foreman.execution=$EXECUTION_ID")
+            if (( ${#owned[@]} )); then docker rm -f "${owned[@]}" >/dev/null 2>&1 || true; fi
+            docker network rm "$container" >/dev/null 2>&1 || true
+            find "$scratch" -depth -mindepth 1 -delete 2>/dev/null || true
+            rmdir "$scratch" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          mkdir "$scratch/workspace" "$scratch/cache" "$scratch/docker"
+          export DOCKER_CONFIG="$scratch/docker"
+
+          # OIDC and execution credentials exist only in this trusted shell.
+          # They are never exported into the job container.
+          audience="$(jq -rn --arg value "$OIDC_AUDIENCE" '$value|@uri')"
+          for attempt in {1..12}; do
+            oidc="$(curl --fail --silent --show-error \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$audience" | jq -er .value)"
+            if response="$(curl --fail --silent --show-error --max-time 30 \
+              -X POST -H "Authorization: Bearer $oidc" "$base/auth")"; then
+              token="$(jq -er .token <<< "$response")"
+              helper_token="$(jq -er .helper_token <<< "$response")"
+              unset response
+              break
+            fi
+            sleep 5
+          done
+          [[ -n "${token:-}" && -n "${helper_token:-}" ]]
+          printf '::add-mask::%s\n' "$token" "$helper_token"
+          unset oidc ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          auth=(-H "Authorization: Bearer $token")
+          request=(curl --fail --silent --show-error --max-time 90 --retry 5 --retry-all-errors)
+          transfer=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-all-errors)
+          "${request[@]}" "${auth[@]}" "$base/config" -o "$scratch/config.json"
+          "${request[@]}" "${auth[@]}" "$base/script?stage=script" -o "$scratch/main.sh"
+          "${request[@]}" "${auth[@]}" "$base/script?stage=after_script&status=success" -o "$scratch/after-success.sh"
+          "${request[@]}" "${auth[@]}" "$base/script?stage=after_script&status=failed" -o "$scratch/after-failure.sh"
+
+          # The official helper image uses the matching upstream archivers,
+          # dependency downloader and health-check implementation.
+          case "$(uname -m)" in
+            x86_64) helper_arch=x86_64 ;;
+            aarch64|arm64) helper_arch=arm64 ;;
+            *) exit 1 ;;
+          esac
+          helper="registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:${helper_arch}-v19.7.0"
+          helper_run() {
+            docker run --rm --label "foreman.execution=$EXECUTION_ID" \
+              --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges \
+              --mount "type=bind,source=$scratch/workspace,target=/workspace" \
+              --mount "type=bind,source=$scratch/cache,target=/cache" \
+              --workdir /workspace --entrypoint /usr/bin/gitlab-runner-helper "$helper" "$@"
+          }
+
+          pull_image() {
+            local image="$1"
+            shift
+            for policy in "$@"; do
+              case "$policy" in
+                always) if docker pull "$image"; then return 0; fi ;;
+                if-not-present) if docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"; then return 0; fi ;;
+                never) if docker image inspect "$image" >/dev/null 2>&1; then return 0; fi ;;
+              esac
+            done
+            return 1
+          }
+
+          run_job() {
+            local image repo sha strategy depth timeout job_token job_id
+            image="$(jq -er .image "$scratch/config.json")"
+            repo="$(jq -er .repository "$scratch/config.json")"
+            sha="$(jq -er .sha "$scratch/config.json")"
+            strategy="$(jq -er .git_strategy "$scratch/config.json")"
+            depth="$(jq -er .depth "$scratch/config.json")"
+            timeout="$(jq -er .timeout "$scratch/config.json")"
+            job_token="$(jq -er .job_token "$scratch/config.json")"
+            job_id="$(jq -er .job_id "$scratch/config.json")"
+            [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._/@:-]*$ ]]
+            [[ "$sha" =~ ^([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$ ]]
+            [[ "$depth" =~ ^[0-9]+$ && "$timeout" =~ ^[0-9]+$ ]]
+            echo "Running with Foreman 3.0"
+            echo "Using GitHub Actions executor"
+            printf 'Image: %s\n' "$image"
+            if [[ "$strategy" == fetch || "$strategy" == clone ]]; then
+              echo "Getting source from Git repository..."
+              git -C "$scratch/workspace" init --quiet
+              git -C "$scratch/workspace" remote add origin "$repo"
+              basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 -w0)"
+              fetch_args=(--no-tags)
+              if (( depth > 0 )); then fetch_args+=(--depth "$depth"); fi
+              mapfile -t refspecs < <(jq -r '.refspecs[]?' "$scratch/config.json")
+              if (( ${#refspecs[@]} == 0 )); then refspecs=("$sha"); fi
+              git -C "$scratch/workspace" -c "http.extraHeader=Authorization: Basic $basic" \
+                -c http.followRedirects=false -c protocol.file.allow=never \
+                fetch --quiet "${fetch_args[@]}" origin "${refspecs[@]}"
+              git -C "$scratch/workspace" checkout --quiet --detach "$sha"
+              unset basic
+            fi
+            unset job_token
+
+            # Registry credentials are used only by the trusted host Docker
+            # client and are never mounted into any build container.
+            while IFS= read -r cred; do
+              if [[ "$(jq -r .type <<< "$cred")" == registry ]]; then
+                registry="$(jq -er .url <<< "$cred")"
+                username="$(jq -er .username <<< "$cred")"
+                if [[ "$image" != "$registry/"* ]] && ! jq -e --arg registry "$registry/" 'any(.services[]?; .image | startswith($registry))' "$scratch/config.json" >/dev/null; then continue; fi
+                jq -r .password <<< "$cred" | docker login --username "$username" --password-stdin "$registry" >/dev/null 2>&1
+              fi
+            done < <(jq -c '.credentials[]?' "$scratch/config.json")
+
+            # Download cache archives to a private scratch directory, then
+            # extract through the official helper. The job never sees the
+            # cache or artifact transfer credential.
+            while IFS= read -r cache; do
+              [[ "$(jq -r .pull <<< "$cache")" == true ]] || continue
+              idx="$(jq -er .index <<< "$cache")"
+              alternatives="$(jq -er .alternates <<< "$cache")"
+              for (( alt=0; alt<=alternatives; alt++ )); do
+                if "${transfer[@]}" -H "Authorization: Bearer $helper_token" "$base/cache/$idx/$alt" -o "$scratch/cache/$idx.zip" 2>/dev/null; then
+                  helper_run cache-extractor --file "/cache/$idx.zip" || echo "WARNING: cache extraction failed"
+                  break
+                fi
+              done
+            done < <(jq -c '.caches[]?' "$scratch/config.json")
+
+            while IFS= read -r dependency; do
+              dep_id="$(jq -er .id <<< "$dependency")"
+              helper_run artifacts-downloader --url "$base/dependencies" --id "$dep_id" --token "$helper_token"
+            done < <(jq -c '.dependencies[]?' "$scratch/config.json")
+
+            docker network create "$container" >/dev/null
+            service_index=0
+            while IFS= read -r service; do
+              service_name="$container-s-$service_index"
+              service_image="$(jq -er .image <<< "$service")"
+              mapfile -t policies < <(jq -r '.pull_policies[]' <<< "$service")
+              pull_image "$service_image" "${policies[@]}"
+              options=(--detach --pull never --name "$service_name" --network "$container" --mount "type=bind,source=$scratch/workspace,target=/workspace" --label "foreman.execution=$EXECUTION_ID" --security-opt no-new-privileges)
+              while IFS= read -r alias; do options+=(--network-alias "$alias"); done < <(jq -r '.aliases[]?' <<< "$service")
+              while IFS= read -r -d '' variable; do options+=(--env "$variable"); done < <(jq -j '.env[]? | ., "\u0000"' <<< "$service")
+              mapfile -d '' -t entrypoint < <(jq -j '.entrypoint[]? | ., "\u0000"' <<< "$service")
+              mapfile -d '' -t command < <(jq -j '.command[]? | ., "\u0000"' <<< "$service")
+              if (( ${#entrypoint[@]} )); then
+                options+=(--entrypoint "${entrypoint[0]}")
+                command=("${entrypoint[@]:1}" "${command[@]}")
+              fi
+              docker run "${options[@]}" -- "$service_image" "${command[@]}" >/dev/null
+              health=(-e "WAIT_FOR_SERVICE_TCP_ADDR=$service_name")
+              mapfile -t ports < <(docker inspect "$service_name" | jq -r '.[0].Config.ExposedPorts // {} | keys[] | select(endswith("/tcp")) | split("/")[0]' | head -20)
+              for port in "${ports[@]}"; do health+=(-e "WAIT_FOR_SERVICE_${port}_TCP_PORT=$port"); done
+              if (( ${#ports[@]} )); then
+                timeout 30 docker run --rm --label "foreman.execution=$EXECUTION_ID" --network "$container" "${health[@]}" --entrypoint /usr/bin/gitlab-runner-helper "$helper" health-check || echo "WARNING: service did not respond within 30 seconds"
+              fi
+              service_index=$((service_index+1))
+            done < <(jq -c '.services[]?' "$scratch/config.json")
+
+            chmod 0644 "$scratch/main.sh" "$scratch/after-success.sh" "$scratch/after-failure.sh"
+            chmod 0777 "$scratch/workspace"
+            cat > "$scratch/entry.sh" <<'SCRIPT'
+          #!/bin/sh
+          set +e
+          if command -v bash >/dev/null 2>&1; then shell=bash; else shell=sh; fi
+          "$shell" /foreman/main.sh
+          result=$?
+          if [ "$result" -eq 0 ]; then "$shell" /foreman/after-success.sh; else "$shell" /foreman/after-failure.sh; fi
+          exit "$result"
+          SCRIPT
+            chmod 0644 "$scratch/entry.sh"
+            mapfile -t policies < <(jq -r '.pull_policies[]' "$scratch/config.json")
+            pull_image "$image" "${policies[@]}"
+            mapfile -d '' -t image_entrypoint < <(jq -j '.entrypoint[]? | ., "\u0000"' "$scratch/config.json")
+            entry_options=()
+            entry_command=(/bin/sh /foreman/entry.sh)
+            if (( ${#image_entrypoint[@]} )); then
+              entry_options=(--entrypoint "${image_entrypoint[0]}")
+              entry_command=("${image_entrypoint[@]:1}" "${entry_command[@]}")
+            fi
+            result=0
+            timeout --kill-after=30 "$timeout" docker run --rm --pull never --name "$container" --label "foreman.execution=$EXECUTION_ID" --network "$container" \
+              --security-opt no-new-privileges \
+              --mount "type=bind,source=$scratch/workspace,target=/workspace" \
+              --mount "type=bind,source=$scratch/main.sh,target=/foreman/main.sh,readonly" \
+              --mount "type=bind,source=$scratch/after-success.sh,target=/foreman/after-success.sh,readonly" \
+              --mount "type=bind,source=$scratch/after-failure.sh,target=/foreman/after-failure.sh,readonly" \
+              --mount "type=bind,source=$scratch/entry.sh,target=/foreman/entry.sh,readonly" \
+              --workdir /workspace "${entry_options[@]}" -- "$image" "${entry_command[@]}" || result=$?
+            # The job container is gone before helpers read the workspace.
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            for (( i=0; i<service_index; i++ )); do docker rm -f "$container-s-$i" >/dev/null 2>&1 || true; done
+            if (( result == 0 )); then outcome=on_success; else outcome=on_failure; fi
+
+            while IFS= read -r cache; do
+              [[ "$(jq -r .push <<< "$cache")" == true && "$(jq -r --arg when "$outcome" '.[$when]' <<< "$cache")" == true ]] || continue
+              idx="$(jq -er .index <<< "$cache")"
+              args=(cache-archiver --file "/cache/$idx.zip" --compression-format zip)
+              while IFS= read -r -d '' p; do args+=(--path "$p"); done < <(jq -j '.paths[]? | ., "\u0000"' <<< "$cache")
+              [[ "$(jq -r .untracked <<< "$cache")" != true ]] || args+=(--untracked)
+              rm -f "$scratch/cache/$idx.zip"
+              if helper_run "${args[@]}" && [[ -f "$scratch/cache/$idx.zip" ]]; then
+                "${transfer[@]}" -H "Authorization: Bearer $helper_token" -X PUT --data-binary @"$scratch/cache/$idx.zip" "$base/cache/$idx/0" >/dev/null || echo "WARNING: cache upload failed"
+              fi
+            done < <(jq -c '.caches[]?' "$scratch/config.json")
+
+            while IFS= read -r artifact; do
+              [[ "$(jq -r --arg when "$outcome" '.[$when]' <<< "$artifact")" == true ]] || continue
+              idx="$(jq -er .index <<< "$artifact")"
+              args=(artifacts-uploader --url "$base/artifacts/$idx" --id "$job_id" --token "$helper_token" --name "$(jq -r .name <<< "$artifact")" --artifact-type "$(jq -r .type <<< "$artifact")" --artifact-format "$(jq -r .format <<< "$artifact")")
+              expire="$(jq -r .expire_in <<< "$artifact")"
+              [[ -z "$expire" ]] || args+=(--expire-in "$expire")
+              while IFS= read -r -d '' p; do args+=(--path "$p"); done < <(jq -j '.paths[]? | ., "\u0000"' <<< "$artifact")
+              while IFS= read -r -d '' p; do args+=(--exclude "$p"); done < <(jq -j '.exclude[]? | ., "\u0000"' <<< "$artifact")
+              [[ "$(jq -r .untracked <<< "$artifact")" != true ]] || args+=(--untracked)
+              if ! helper_run "${args[@]}"; then
+                echo "ERROR: artifact upload failed"
+                if (( result == 0 )); then result=1; fi
+              fi
+            done < <(jq -c '.artifacts[]?' "$scratch/config.json")
+            return "$result"
+          }
+
+          log="$scratch/output"
+          : > "$log"
+          run_job >> "$log" 2>&1 &
+          pid=$!
+
+          # Only the server-masked trace is printed to the GitHub console.
+          # The random stop marker prevents user output from becoming Actions
+          # control commands.
+          marker="$(openssl rand -hex 32)"
+          printf '::stop-commands::%s\n' "$marker"
+          offset=0
+          next_heartbeat=$SECONDS
+          while kill -0 "$pid" 2>/dev/null || (( offset < $(stat -c%s "$log") )); do
+            dd if="$log" of="$scratch/chunk" bs=64K iflag=skip_bytes,count_bytes skip="$offset" count=65536 status=none
+            size="$(stat -c%s "$scratch/chunk")"
+            if (( size > 0 )); then
+              "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" \
+                -H "Content-Type: application/octet-stream" --data-binary @"$scratch/chunk" \
+                "$base/trace" -o "$scratch/masked"
+              cat "$scratch/masked"
+              offset=$((offset + size))
+            else
+              sleep 2
+            fi
+            if (( SECONDS >= next_heartbeat )); then
+              "${request[@]}" "${auth[@]}" -X POST "$base/heartbeat" -o /dev/null
+              next_heartbeat=$((SECONDS + 15))
+            fi
+          done
+          set +e
+          wait "$pid"
+          exit_code=$?
+          set -e
+          "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" \
+            -H 'X-Foreman-Final: true' --data-binary '' "$base/trace" -o "$scratch/masked"
+          cat "$scratch/masked"
+          printf '\n::%s::\n' "$marker"
+          "${request[@]}" "${auth[@]}" -X POST -H 'Content-Type: application/json' \
+            --data "$(jq -nc --argjson code "$exit_code" '{exit_code:$code}')" "$base/finish" -o /dev/null
+          exit "$exit_code"
+
+  unix-shell:
+    if: inputs.executor == 'shell' || inputs.executor == 'macos'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      EXECUTION_ID: ${{ inputs.execution_id }}
+      FOREMAN_URL: ${{ inputs.foreman_url }}
+      OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+      EXECUTOR: ${{ inputs.executor }}
+    steps:
+      - name: Execute with a restricted shell account
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$EXECUTION_ID" =~ ^[A-Za-z0-9_-]{32}$ && "$FOREMAN_URL" == https://* ]]
+          os="$(uname -s)"
+          [[ "$EXECUTOR" == shell && "$os" == Linux || "$EXECUTOR" == macos && "$os" == Darwin ]]
+          base="$FOREMAN_URL/api/v1/executions/$EXECUTION_ID"
+          scratch="$(mktemp -d)"
+          job_root="/tmp/foreman-job-$EXECUTION_ID"
+          workspace="$job_root/workspace"
+          job_user=foreman_job
+          runner_user="$(id -un)"
+          created_user=false
+          created_group=false
+          created_root=false
+          cleanup() {
+            if [[ "$created_user" == true ]]; then
+              sudo -n pkill -KILL -u "$job_user" 2>/dev/null || true
+              if [[ "$os" == Darwin ]]; then
+                sudo -n dscl . -delete "/Users/$job_user" || true
+              else
+                sudo -n userdel "$job_user" || true
+              fi
+            fi
+            if [[ "$created_group" == true ]]; then sudo -n dscl . -delete "/Groups/$job_user" || true; fi
+            if [[ "$created_root" == true ]]; then sudo -n find "$job_root" -depth -delete 2>/dev/null || true; fi
+            find "$scratch" -depth -delete 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          # Protect the controller's runner files and temporary credentials
+          # from the separate, unprivileged build account.
+          chmod 0700 "$HOME" "$RUNNER_TEMP" "$scratch"
+          [[ ! -e "$job_root" ]]
+          mkdir -m 0711 "$job_root"
+          created_root=true
+          mkdir -m 0700 "$workspace"
+          if id "$job_user" >/dev/null 2>&1; then exit 1; fi
+          if [[ "$os" == Darwin ]]; then
+            uid=550
+            while dscl . -search /Users UniqueID "$uid" | grep -q .; do uid=$((uid+1)); done
+            gid=550
+            while dscl . -search /Groups PrimaryGroupID "$gid" | grep -q .; do gid=$((gid+1)); done
+            sudo -n dscl . -create "/Groups/$job_user"
+            created_group=true
+            sudo -n dscl . -create "/Groups/$job_user" PrimaryGroupID "$gid"
+            sudo -n dscl . -create "/Users/$job_user"
+            created_user=true
+            sudo -n dscl . -create "/Users/$job_user" UniqueID "$uid"
+            sudo -n dscl . -create "/Users/$job_user" PrimaryGroupID "$gid"
+            sudo -n dscl . -create "/Users/$job_user" UserShell /bin/bash
+            sudo -n dscl . -create "/Users/$job_user" NFSHomeDirectory "$workspace"
+            sudo -n dscl . -create "/Users/$job_user" Password '*'
+          else
+            sudo -n useradd --no-create-home --home-dir "$workspace" --shell /bin/bash "$job_user"
+            created_user=true
+          fi
+          if sudo -n -u "$job_user" -- sudo -n -l >/dev/null 2>&1; then
+            echo "Restricted account unexpectedly has sudo rights"; exit 1
+          fi
+          if [[ -S /var/run/docker.sock ]] && sudo -n -u "$job_user" test -w /var/run/docker.sock; then
+            echo "Restricted account has Docker access"; exit 1
+          fi
+
+          audience="$(jq -rn --arg value "$OIDC_AUDIENCE" '$value|@uri')"
+          for attempt in {1..12}; do
+            oidc="$(curl --fail --silent --show-error -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$audience" | jq -er .value)"
+            if response="$(curl --fail --silent --show-error --max-time 30 -X POST -H "Authorization: Bearer $oidc" "$base/auth")"; then
+              token="$(jq -er .token <<< "$response")"
+              helper_token="$(jq -er .helper_token <<< "$response")"
+              unset response
+              break
+            fi
+            sleep 5
+          done
+          [[ -n "${token:-}" && -n "${helper_token:-}" ]]
+          printf '::add-mask::%s\n' "$token" "$helper_token"
+          unset oidc ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          printf 'Authorization: Bearer %s\n' "$token" > "$scratch/auth-header"
+          auth=(-H "@$scratch/auth-header")
+          transfer=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-all-errors)
+          request=(curl --fail --silent --show-error --max-time 100 --retry 5 --retry-all-errors)
+          "${request[@]}" "${auth[@]}" "$base/config" -o "$scratch/config.json"
+          [[ "$(jq -er .workspace "$scratch/config.json")" == "$workspace" && "$(jq -er .executor "$scratch/config.json")" == "$EXECUTOR" ]]
+          scripts="$job_root/scripts"
+          mkdir -m 0755 "$scripts"
+          "${request[@]}" "${auth[@]}" "$base/script?stage=script" -o "$scripts/main.sh"
+          "${request[@]}" "${auth[@]}" "$base/script?stage=after_script&status=success" -o "$scripts/after-success.sh"
+          "${request[@]}" "${auth[@]}" "$base/script?stage=after_script&status=failed" -o "$scripts/after-failure.sh"
+          chmod 0444 "$scripts/"*.sh
+
+          # Use the official upstream runner's helper subcommands; the
+          # downloaded executable is never invoked by the job account.
+          if jq -e '((.caches // []) + (.artifacts // []) + (.dependencies // [])) | length > 0' "$scratch/config.json" >/dev/null; then
+            case "$os/$(uname -m)" in
+              Linux/x86_64) platform=gitlab-runner-helper/gitlab-runner-helper.x86_64; sha=b7a8b66508ebbff22209e7165fbc939fe9b3c346cae9c354c14c4c4b20ab3ba6 ;;
+              Linux/aarch64|Linux/arm64) platform=gitlab-runner-helper/gitlab-runner-helper.arm64; sha=c4a730577be9dc8f3e42c3546852a0db50a633b1d96e2f15a0da11967fd73089 ;;
+              Darwin/x86_64) platform=gitlab-runner-darwin-amd64; sha=0a627a0b30722d8480dd99e1827e97a2d12a72d6ada1428f40240bc56936d393 ;;
+              Darwin/arm64) platform=gitlab-runner-darwin-arm64; sha=805456f26b95b4ea936ded84688e56abafe882ab25acdaedf7ca7d8b3042c521 ;;
+              *) exit 1 ;;
+            esac
+            curl --fail --location --silent --show-error --max-time 300 --retry 2 "https://gitlab-runner-downloads.s3.amazonaws.com/v19.7.0/binaries/$platform" -o "$scratch/gitlab-runner"
+            printf '%s  %s\n' "$sha" "$scratch/gitlab-runner" | shasum -a 256 -c -
+            chmod 0700 "$scratch/gitlab-runner"
+          fi
+          helper_run() { (cd "$workspace" && "$scratch/gitlab-runner" "$@"); }
+
+          # Expose standard system and globally installed hosted-runner
+          # tools, excluding controller-owned home and temporary paths.
+          safe_path="/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin"
+          IFS=: read -ra path_parts <<< "$PATH"
+          for component in "${path_parts[@]}"; do
+            [[ "$component" == /* && "$component" != "$HOME"* && "$component" != "$RUNNER_TEMP"* && "$component" != "$scratch"* ]] || continue
+            if sudo -n -u "$job_user" test -d "$component"; then safe_path="$safe_path:$component"; fi
+          done
+          job_command() {
+            (cd "$job_root" && sudo -n -u "$job_user" -- env -i HOME="$workspace" USER="$job_user" LOGNAME="$job_user" PATH="$safe_path" TERM=dumb /bin/bash -c 'cd "$HOME" && exec /bin/bash "$@"' _ "$@")
+          }
+          size_of() { wc -c < "$1" | tr -d '[:space:]'; }
+          run_job() {
+            local repo sha strategy depth job_token job_id timeout
+            repo="$(jq -er .repository "$scratch/config.json")"
+            sha="$(jq -er .sha "$scratch/config.json")"
+            strategy="$(jq -er .git_strategy "$scratch/config.json")"
+            depth="$(jq -er .depth "$scratch/config.json")"
+            job_token="$(jq -er .job_token "$scratch/config.json")"
+            job_id="$(jq -er .job_id "$scratch/config.json")"
+            timeout="$(jq -er .timeout "$scratch/config.json")"
+            echo "Running with Foreman 3.0 · $os shell executor"
+            if [[ "$strategy" == fetch || "$strategy" == clone ]]; then
+              git -C "$workspace" init --quiet
+              git -C "$workspace" remote add origin "$repo"
+              basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 | tr -d '\n')"
+              args=(--no-tags)
+              if (( depth > 0 )); then args+=(--depth "$depth"); fi
+              refs=()
+              while IFS= read -r ref; do refs+=("$ref"); done < <(jq -r '.refspecs[]?' "$scratch/config.json")
+              if (( ${#refs[@]} == 0 )); then refs=("$sha"); fi
+              git -C "$workspace" -c "http.extraHeader=Authorization: Basic $basic" -c http.followRedirects=false -c protocol.file.allow=never fetch --quiet "${args[@]}" origin "${refs[@]}"
+              git -C "$workspace" checkout --quiet --detach "$sha"
+              unset basic
+            fi
+            unset job_token
+            while IFS= read -r cache; do
+              [[ "$(jq -r .pull <<< "$cache")" == true ]] || continue
+              idx="$(jq -er .index <<< "$cache")"
+              alternatives="$(jq -er .alternates <<< "$cache")"
+              for (( alt=0; alt<=alternatives; alt++ )); do
+                if "${transfer[@]}" -H "Authorization: Bearer $helper_token" "$base/cache/$idx/$alt" -o "$scratch/$idx.zip" 2>/dev/null; then
+                  helper_run cache-extractor --file "$scratch/$idx.zip" || echo "WARNING: cache extraction failed"
+                  break
+                fi
+              done
+            done < <(jq -c '.caches[]?' "$scratch/config.json")
+            while IFS= read -r dependency; do
+              dep_id="$(jq -er .id <<< "$dependency")"
+              helper_run artifacts-downloader --url "$base/dependencies" --id "$dep_id" --token "$helper_token"
+            done < <(jq -c '.dependencies[]?' "$scratch/config.json")
+            sudo -n chown -hR "$job_user" "$workspace"
+            sudo -n install -d -m 0700 -o "$job_user" "$workspace.tmp"
+            # Enforce the GitLab job timeout and reap every process belonging
+            # to the build account before the trusted helper reads outputs.
+            (sleep "$timeout"; touch "$scratch/timed-out"; sudo -n pkill -KILL -u "$job_user" 2>/dev/null || true) &
+            watchdog=$!
+            result=0
+            job_command "$scripts/main.sh" || result=$?
+            if [[ -e "$scratch/timed-out" ]]; then
+              result=124
+            elif (( result == 0 )); then
+              job_command "$scripts/after-success.sh" || true
+            else
+              job_command "$scripts/after-failure.sh" || true
+            fi
+            if [[ -e "$scratch/timed-out" ]]; then result=124; fi
+            kill "$watchdog" 2>/dev/null || true
+            sudo -n pkill -KILL -u "$job_user" 2>/dev/null || true
+            sudo -n chown -hR "$runner_user" "$workspace"
+            if (( result == 0 )); then outcome=on_success; else outcome=on_failure; fi
+            while IFS= read -r cache; do
+              [[ "$(jq -r .push <<< "$cache")" == true && "$(jq -r --arg when "$outcome" '.[$when]' <<< "$cache")" == true ]] || continue
+              idx="$(jq -er .index <<< "$cache")"
+              archive="$scratch/$idx.zip"
+              args=(cache-archiver --file "$archive" --compression-format zip)
+              while IFS= read -r -d '' p; do args+=(--path "$p"); done < <(jq -j '.paths[]? | ., "\u0000"' <<< "$cache")
+              [[ "$(jq -r .untracked <<< "$cache")" != true ]] || args+=(--untracked)
+              rm -f "$archive"
+              if helper_run "${args[@]}" && [[ -f "$archive" ]]; then "${transfer[@]}" -H "Authorization: Bearer $helper_token" -X PUT --data-binary @"$archive" "$base/cache/$idx/0" >/dev/null || echo "WARNING: cache upload failed"; fi
+            done < <(jq -c '.caches[]?' "$scratch/config.json")
+            while IFS= read -r artifact; do
+              [[ "$(jq -r --arg when "$outcome" '.[$when]' <<< "$artifact")" == true ]] || continue
+              idx="$(jq -er .index <<< "$artifact")"
+              args=(artifacts-uploader --url "$base/artifacts/$idx" --id "$job_id" --token "$helper_token" --name "$(jq -r .name <<< "$artifact")" --artifact-type "$(jq -r .type <<< "$artifact")" --artifact-format "$(jq -r .format <<< "$artifact")")
+              expire="$(jq -r .expire_in <<< "$artifact")"
+              [[ -z "$expire" ]] || args+=(--expire-in "$expire")
+              while IFS= read -r -d '' p; do args+=(--path "$p"); done < <(jq -j '.paths[]? | ., "\u0000"' <<< "$artifact")
+              while IFS= read -r -d '' p; do args+=(--exclude "$p"); done < <(jq -j '.exclude[]? | ., "\u0000"' <<< "$artifact")
+              [[ "$(jq -r .untracked <<< "$artifact")" != true ]] || args+=(--untracked)
+              if ! helper_run "${args[@]}"; then echo "ERROR: artifact upload failed"; if (( result == 0 )); then result=1; fi; fi
+            done < <(jq -c '.artifacts[]?' "$scratch/config.json")
+            return "$result"
+          }
+          log="$scratch/output"
+          : > "$log"
+          run_job >> "$log" 2>&1 &
+          pid=$!
+          marker="$(openssl rand -hex 32)"
+          printf '::stop-commands::%s\n' "$marker"
+          offset=0
+          next_heartbeat=$SECONDS
+          while kill -0 "$pid" 2>/dev/null || (( offset < $(size_of "$log") )); do
+            dd if="$log" of="$scratch/chunk" bs=1 skip="$offset" count=65536 2>/dev/null
+            size="$(size_of "$scratch/chunk")"
+            if (( size > 0 )); then
+              "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" -H "Content-Type: application/octet-stream" --data-binary @"$scratch/chunk" "$base/trace" -o "$scratch/masked"
+              cat "$scratch/masked"
+              offset=$((offset+size))
+            else sleep 2; fi
+            if (( SECONDS >= next_heartbeat )); then
+              "${request[@]}" "${auth[@]}" -X POST "$base/heartbeat" -o /dev/null
+              next_heartbeat=$((SECONDS+15))
+            fi
+          done
+          set +e
+          wait "$pid"; exit_code=$?
+          set -e
+          "${request[@]}" "${auth[@]}" -X PATCH -H "X-Foreman-Offset: $offset" -H 'X-Foreman-Final: true' --data-binary '' "$base/trace" -o "$scratch/masked"
+          cat "$scratch/masked"
+          printf '\n::%s::\n' "$marker"
+          "${request[@]}" "${auth[@]}" -X POST -H 'Content-Type: application/json' --data "$(jq -nc --argjson code "$exit_code" '{exit_code:$code}')" "$base/finish" -o /dev/null
+          exit "$exit_code"
+
+  windows-shell:
+    if: inputs.executor == 'windows'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      EXECUTION_ID: ${{ inputs.execution_id }}
+      FOREMAN_URL: ${{ inputs.foreman_url }}
+      OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+    steps:
+      - name: Execute with a restricted Windows account
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EXECUTION_ID -notmatch '^[A-Za-z0-9_-]{32}$' -or $env:FOREMAN_URL -notmatch '^https://') { throw 'Invalid execution' }
+          $base = "$env:FOREMAN_URL/api/v1/executions/$env:EXECUTION_ID"
+          $jobRoot = "C:/foreman-job-$env:EXECUTION_ID"
+          $workspace = "$jobRoot/workspace"
+          $scratch = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          $username = "fm_" + $env:EXECUTION_ID.Substring(0, 12)
+          $controller = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $created = $false
+          $rootCreated = $false
+          function Native([string]$Program, [string[]]$Arguments) {
+            if ($script:traceReady) {
+              & $Program @Arguments 2>&1 | ForEach-Object {
+                [IO.File]::WriteAllText("$scratch/native-line", "$_`n", [Text.UTF8Encoding]::new($false))
+                $position = 0L
+                Send-Trace "$scratch/native-line" ([ref]$position)
+              }
+            } else { & $Program @Arguments }
+            if ($LASTEXITCODE -ne 0) { throw "Command failed: $Program" }
+          }
+          function Lock-Directory($Path) {
+            Native icacls.exe @($Path, '/inheritance:r', '/grant:r', "*${controller}:(OI)(CI)F", '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+          }
+          function Stop-BuildProcesses {
+            Get-CimInstance Win32_Process | ForEach-Object {
+              $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue
+              if ($owner.User -eq $username) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            }
+          }
+          try {
+            if (Test-Path $jobRoot) { throw 'Workspace already exists' }
+            New-Item -ItemType Directory -Path $jobRoot, $scratch | Out-Null
+            $rootCreated = $true
+            Lock-Directory $jobRoot
+            Lock-Directory $env:RUNNER_TEMP
+            Lock-Directory $scratch
+            $secret = ConvertTo-SecureString ([guid]::NewGuid().ToString() + 'aA9!') -AsPlainText -Force
+            $user = New-LocalUser -Name $username -Password $secret -AccountNeverExpires -PasswordNeverExpires
+            $created = $true
+            $sid = $user.SID.Value
+            $usersGroup = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+            $adminsGroup = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+            if (!(Get-LocalGroupMember -SID $usersGroup | Where-Object { $_.SID.Value -eq $sid })) {
+              Add-LocalGroupMember -SID $usersGroup -Member $user
+            }
+            if (Get-LocalGroupMember -SID $adminsGroup | Where-Object { $_.SID.Value -eq $sid }) { throw 'Build account unexpectedly has administrator rights' }
+            $credential = [pscredential]::new(".\$username", $secret)
+            Native icacls.exe @($jobRoot, '/grant:r', "*${sid}:RX")
+            New-Item -ItemType Directory -Path $workspace, "$workspace.tmp" | Out-Null
+            Native icacls.exe @("$workspace.tmp", '/grant:r', "*${sid}:(OI)(CI)M")
+            Native icacls.exe @($workspace, '/grant:r', "*${sid}:(OI)(CI)M")
+            $scripts = Join-Path $jobRoot scripts
+            New-Item -ItemType Directory -Path $scripts | Out-Null
+            Native icacls.exe @($scripts, '/grant:r', "*${sid}:(OI)(CI)RX")
+
+            $audience = [uri]::EscapeDataString($env:OIDC_AUDIENCE)
+            $auth = $null
+            for ($i = 0; $i -lt 12; $i++) {
+              try {
+                $oidc = (Invoke-RestMethod -Uri "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=$audience" -Headers @{Authorization="Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN"}).value
+                $auth = Invoke-RestMethod -Method Post -Uri "$base/auth" -Headers @{Authorization="Bearer $oidc"}
+                break
+              } catch { Start-Sleep -Seconds 5 }
+            }
+            if (!$auth.token -or !$auth.helper_token) { throw 'Execution authentication failed' }
+            Write-Output "::add-mask::$($auth.token)"
+            Write-Output "::add-mask::$($auth.helper_token)"
+            $headers = @{Authorization="Bearer $($auth.token)"}
+            $helperHeaders = @{Authorization="Bearer $($auth.helper_token)"}
+            Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN, Env:ACTIONS_ID_TOKEN_REQUEST_URL -ErrorAction SilentlyContinue
+            $config = Invoke-RestMethod -Uri "$base/config" -Headers $headers
+            if ($config.executor -ne 'windows' -or $config.workspace -ne $workspace) { throw 'Executor mismatch' }
+            foreach ($stage in @('script','after-success','after-failure')) {
+              $query = switch ($stage) {
+                'script' { 'stage=script' }
+                'after-success' { 'stage=after_script&status=success' }
+                'after-failure' { 'stage=after_script&status=failed' }
+              }
+              Invoke-WebRequest -Uri "$base/script?$query" -Headers $headers -OutFile "$scripts/$stage.ps1"
+            }
+            if (@($config.caches | Where-Object { $_ }).Count + @($config.artifacts | Where-Object { $_ }).Count + @($config.dependencies | Where-Object { $_ }).Count -gt 0) {
+              $arch, $sha = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
+                'X64' { 'x86_64'; '52434c4819d5ad9ee99c8d8e30bde70499e6cde96d4c0d0a06eedf8dff5e9904' }
+                'Arm64' { 'arm64'; '97347b6ba233e0a2a2b671b39bfa4e84de66af4c494c7e2f4208068e61842d22' }
+                default { throw 'Unsupported Windows architecture' }
+              }
+              $helper = "$scratch/gitlab-runner.exe"
+              Invoke-WebRequest -Uri "https://gitlab-runner-downloads.s3.amazonaws.com/v19.7.0/binaries/gitlab-runner-helper/gitlab-runner-helper.$arch-windows.exe" -OutFile $helper
+              if ((Get-FileHash $helper -Algorithm SHA256).Hash -ne $sha) { throw 'Runner checksum mismatch' }
+            }
+            $script:offset = 0L
+            $script:nextHeartbeat = [DateTime]::UtcNow
+            $deadline = [DateTime]::UtcNow.AddSeconds($config.timeout)
+            $marker = [guid]::NewGuid().ToString('N')
+            Write-Output "::stop-commands::$marker"
+            function Send-Trace($Path, [ref]$position) {
+              $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+              try {
+                $stream.Position = $position.Value
+                $buffer = [byte[]]::new(65536)
+                while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                  $chunk = $buffer[0..($count-1)]
+                  [IO.File]::WriteAllBytes("$scratch/chunk", $chunk)
+                  $traceHeaders = $headers.Clone()
+                  $traceHeaders['X-Foreman-Offset'] = [string]$script:offset
+                  Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $traceHeaders -ContentType 'application/octet-stream' -InFile "$scratch/chunk" -OutFile "$scratch/masked"
+                  [Console]::Write([IO.File]::ReadAllText("$scratch/masked"))
+                  $position.Value += $count
+                  $script:offset += $count
+                }
+              } finally { $stream.Dispose() }
+            }
+            $script:traceReady = $true
+            Push-Location $workspace
+            try {
+              if ($config.git_strategy -in @('fetch','clone')) {
+                Native git @('init','--quiet')
+                Native git @('remote','add','origin',$config.repository)
+                $basic = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("gitlab-ci-token:$($config.job_token)"))
+                $fetch = @('-c',"http.extraHeader=Authorization: Basic $basic",'-c','http.followRedirects=false','fetch','--quiet','--no-tags')
+                if ($config.depth -gt 0) { $fetch += @('--depth',[string]$config.depth) }
+                $refs = @($config.refspecs | Where-Object { $_ })
+                if ($refs.Count -eq 0) { $refs = @($config.sha) }
+                Native git ($fetch + @('origin') + $refs)
+                Native git @('checkout','--quiet','--detach',$config.sha)
+              }
+              foreach ($cache in $config.caches) {
+                if (!$cache.pull) { continue }
+                $archive = "$scratch/cache-$($cache.index).zip"
+                for ($alt = 0; $alt -le $cache.alternates; $alt++) {
+                  try {
+                    Invoke-WebRequest -Uri "$base/cache/$($cache.index)/$alt" -Headers $helperHeaders -OutFile $archive
+                    Native $helper @('cache-extractor','--file',$archive)
+                    break
+                  } catch { Write-Output 'Cache unavailable' }
+                }
+              }
+              foreach ($dependency in $config.dependencies) {
+                Native $helper @('artifacts-downloader','--url',"$base/dependencies",'--id',[string]$dependency.id,'--token',$auth.helper_token)
+              }
+              Native icacls.exe @($workspace, '/grant:r', "*${sid}:(OI)(CI)M", '/T', '/Q')
+              function Run-Stage($Stage) {
+                $out = "$scratch/$Stage.out"
+                $err = "$scratch/$Stage.err"
+                $exe = (Get-Command pwsh).Source
+                $proc = Start-Process -FilePath $exe -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-File',"`"$scripts/$Stage.ps1`"") -WorkingDirectory $workspace -Credential $credential -LoadUserProfile -UseNewEnvironment -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+                $outPosition = 0L; $errPosition = 0L
+                do {
+                  Send-Trace $out ([ref]$outPosition)
+                  Send-Trace $err ([ref]$errPosition)
+                  if ([DateTime]::UtcNow -ge $script:nextHeartbeat) {
+                    Invoke-RestMethod -Method Post -Uri "$base/heartbeat" -Headers $headers | Out-Null
+                    $script:nextHeartbeat = [DateTime]::UtcNow.AddSeconds(15)
+                  }
+                  if ([DateTime]::UtcNow -ge $deadline) { Stop-BuildProcesses; return 124 }
+                  Start-Sleep -Seconds 2
+                  $proc.Refresh()
+                } until ($proc.HasExited)
+                Send-Trace $out ([ref]$outPosition)
+                Send-Trace $err ([ref]$errPosition)
+                $proc.WaitForExit()
+                return $proc.ExitCode
+              }
+              $result = Run-Stage script
+              if ($result -eq 0) { Run-Stage after-success | Out-Null; $outcome = 'on_success' }
+              else { if ($result -ne 124) { Run-Stage after-failure | Out-Null }; $outcome = 'on_failure' }
+              Stop-BuildProcesses
+              foreach ($cache in $config.caches) {
+                if (!$cache.push -or !$cache.$outcome) { continue }
+                $archive = "$scratch/cache-$($cache.index).zip"
+                Remove-Item $archive -ErrorAction SilentlyContinue
+                $argsList = @('cache-archiver','--file',$archive,'--compression-format','zip')
+                foreach ($path in $cache.paths) { $argsList += @('--path',$path) }
+                if ($cache.untracked) { $argsList += '--untracked' }
+                try {
+                  Native $helper $argsList
+                  if (Test-Path $archive) { Invoke-WebRequest -Method Put -Uri "$base/cache/$($cache.index)/0" -Headers $helperHeaders -InFile $archive | Out-Null }
+                } catch { Write-Output 'Cache upload failed' }
+              }
+              foreach ($artifact in $config.artifacts) {
+                if (!$artifact.$outcome) { continue }
+                $argsList = @('artifacts-uploader','--url',"$base/artifacts/$($artifact.index)",'--id',[string]$config.job_id,'--token',$auth.helper_token,'--name',$artifact.name,'--artifact-type',$artifact.type,'--artifact-format',$artifact.format)
+                foreach ($path in $artifact.paths) { $argsList += @('--path',$path) }
+                foreach ($path in $artifact.exclude) { $argsList += @('--exclude',$path) }
+                if ($artifact.expire_in) { $argsList += @('--expire-in',$artifact.expire_in) }
+                if ($artifact.untracked) { $argsList += '--untracked' }
+                try { Native $helper $argsList } catch { if ($result -eq 0) { $result = 1 } }
+              }
+              $finalHeaders = $headers.Clone()
+              $finalHeaders['X-Foreman-Offset'] = [string]$offset
+              $finalHeaders['X-Foreman-Final'] = 'true'
+              Invoke-WebRequest -Method Patch -Uri "$base/trace" -Headers $finalHeaders -ContentType 'application/octet-stream' -Body '' -OutFile "$scratch/masked"
+              [Console]::Write([IO.File]::ReadAllText("$scratch/masked"))
+              $script:traceReady = $false
+              Write-Output "`n::${marker}::"
+              Invoke-RestMethod -Method Post -Uri "$base/finish" -Headers $headers -ContentType 'application/json' -Body (@{exit_code=$result} | ConvertTo-Json -Compress) | Out-Null
+              exit $result
+            } finally { Pop-Location }
+          } finally {
+            if ($created) { Stop-BuildProcesses; Remove-LocalUser -Name $username -ErrorAction SilentlyContinue }
+            if ($rootCreated) { Remove-Item -LiteralPath $jobRoot -Recurse -Force -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+          }

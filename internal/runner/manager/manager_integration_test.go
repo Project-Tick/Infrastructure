@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/database"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/github"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/runner/manager"
+	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/runner/upstream"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/scheduler"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/migrations"
 )
@@ -35,6 +37,25 @@ type fakeCoordinator struct {
 	final common.JobState
 }
 
+func (f *fakeCoordinator) UploadArtifact(job *spec.Job, plan upstream.ArtifactPlan, name, file string) (common.UploadState, error) {
+	if job.ID != 42 || plan.Type != "archive" || name != "pages.zip" {
+		return common.UploadFailed, io.ErrUnexpectedEOF
+	}
+	body, err := os.ReadFile(file)
+	if err != nil || string(body) != "zip-test" {
+		return common.UploadFailed, io.ErrUnexpectedEOF
+	}
+	return common.UploadSucceeded, nil
+}
+func (f *fakeCoordinator) DownloadArtifact(dep spec.Dependency, dest io.WriteCloser) common.DownloadState {
+	if dep.ID != 41 || dep.Token != "dependency-token" {
+		return common.DownloadForbidden
+	}
+	if _, err := dest.Write([]byte("dependency-zip")); err != nil {
+		return common.DownloadFailed
+	}
+	return common.DownloadSucceeded
+}
 func (f *fakeCoordinator) JobStatus(context.Context, *spec.Job) (string, error) {
 	return "running", nil
 }
@@ -68,7 +89,9 @@ func (f *fakeCoordinator) PatchTrace(_ *spec.Job, body []byte, offset int) commo
 
 type fakeDispatcher struct{}
 
-func (fakeDispatcher) Dispatch(context.Context, string, string) (int64, error)   { return 77, nil }
+func (fakeDispatcher) Dispatch(context.Context, string, string, string) (int64, error) {
+	return 77, nil
+}
 func (fakeDispatcher) FindRun(context.Context, string, time.Time) (int64, error) { return 77, nil }
 func (fakeDispatcher) Run(context.Context, int64) (github.Run, error) {
 	return github.Run{ID: 77, Status: "in_progress"}, nil
@@ -108,17 +131,26 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 	cfg.Runner.SystemID = "s_test"
 	cfg.Runner.PayloadKey = base64.StdEncoding.EncodeToString(make([]byte, 32))
 	cfg.Runner.MaxConcurrent = 1
+	cfg.Runner.CacheDirectory = t.TempDir()
+	cfg.Runner.ArtifactDirectory = t.TempDir()
+	cfg.Runner.MaxTransferBytes = 1 << 20
+	cfg.Runner.MaxCacheBytes = 2 << 20
 	cfg.Runner.AllowedProjectIDs = []int64{9}
 	cfg.Runner.AllowedLabels = []string{"ubuntu-24.04"}
 	cfg.Runner.DefaultLabel = "ubuntu-24.04"
 	cfg.HTTP.BaseURL = "http://127.0.0.1:8080"
 	coord := &fakeCoordinator{job: &spec.Job{
 		ID: 42, Token: "job-token", JobScopedRunnerToken: "manager-only",
-		JobInfo:    spec.JobInfo{ProjectID: 9, PipelineID: 10, Name: "build"},
-		GitInfo:    spec.GitInfo{RepoURL: "https://gitlab-ci-token:job-token@gitlab.example.test/pt/project.git", Sha: strings.Repeat("a", 40)},
-		RunnerInfo: spec.RunnerInfo{Timeout: 120},
-		Variables:  spec.Variables{{Key: "SECRET", Value: "secret-value", Masked: true}},
-		Steps:      spec.Steps{{Name: spec.StepNameScript, Script: []string{"echo hello"}}},
+		JobInfo:      spec.JobInfo{ProjectID: 9, PipelineID: 10, Name: "build"},
+		GitInfo:      spec.GitInfo{RepoURL: "https://gitlab-ci-token:job-token@gitlab.example.test/pt/project.git", Sha: strings.Repeat("a", 40)},
+		RunnerInfo:   spec.RunnerInfo{Timeout: 120},
+		Artifacts:    spec.Artifacts{{Paths: spec.ArtifactPaths{"public"}, Name: "pages", Type: "archive", Format: spec.ArtifactFormatZip}},
+		Cache:        spec.Caches{{Key: "self-cache", Paths: spec.ArtifactPaths{"public"}, Policy: spec.CachePolicyPullPush}},
+		Dependencies: spec.Dependencies{{ID: 41, Token: "dependency-token", ArtifactsFile: spec.DependencyArtifactsFile{Filename: "artifacts.zip"}}},
+		Services:     spec.Services{{Name: "postgres:16-alpine", Alias: "postgres"}},
+
+		Variables: spec.Variables{{Key: "SECRET", Value: "secret-value", Masked: true}},
+		Steps:     spec.Steps{{Name: spec.StepNameScript, Script: []string{"echo hello"}}},
 	}}
 	start := func() *manager.Manager {
 		m, err := manager.New(pool, cfg, coord, fakeDispatcher{})
@@ -171,7 +203,7 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(api.Router(pool, oauth.New(cfg, pool), executionAPI, cfg))
+	server := httptest.NewServer(api.Router(pool, oauth.New(cfg, pool), executionAPI, cfg, nil))
 	defer server.Close()
 	call := func(method, path, token string, body []byte, headers map[string]string, want int) []byte {
 		t.Helper()
@@ -198,12 +230,37 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 		return result
 	}
 	var auth struct {
-		Token string `json:"token"`
+		Token       string `json:"token"`
+		HelperToken string `json:"helper_token"`
 	}
 	if err := json.Unmarshal(call("POST", "/auth", "oidc-jti", nil, nil, 200), &auth); err != nil || auth.Token == "" {
 		t.Fatal("worker authentication failed")
 	}
 	call("POST", "/auth", "oidc-jti", nil, nil, 409)
+	if auth.HelperToken == "" || auth.HelperToken == auth.Token {
+		t.Fatal("missing scoped helper token")
+	}
+	call("GET", "/config", auth.HelperToken, nil, nil, 401)
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	part, err := writer.CreateFormFile("file", "pages.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Write([]byte("zip-test"))
+	writer.Close()
+	artifactPath := "/artifacts/0/api/v4/jobs/42/artifacts?artifact_format=zip&artifact_type=archive"
+	headers := map[string]string{"Content-Type": writer.FormDataContentType()}
+	call("POST", artifactPath, auth.HelperToken, form.Bytes(), headers, 201)
+	call("POST", artifactPath, auth.HelperToken, form.Bytes(), headers, 201)
+	if got := call("GET", "/dependencies/api/v4/jobs/41/artifacts", auth.HelperToken, nil, nil, 200); string(got) != "dependency-zip" {
+		t.Fatal("dependency mismatch")
+	}
+	call("GET", "/dependencies/api/v4/jobs/99/artifacts", auth.HelperToken, nil, nil, 404)
+	call("PUT", "/cache/0/0", auth.HelperToken, []byte("cache-test"), nil, 200)
+	if got := call("GET", "/cache/0/0", auth.HelperToken, nil, nil, 200); string(got) != "cache-test" {
+		t.Fatal("cache mismatch")
+	}
 	configBody := call("GET", "/config", auth.Token, nil, nil, 200)
 	if bytes.Contains(configBody, []byte("manager-only")) || !bytes.Contains(configBody, []byte("job-token")) {
 		t.Fatal("unexpected job configuration credentials")
@@ -230,7 +287,7 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		if row.State == "succeeded" {
-			if row.Payload != nil || row.WorkerTokenHash != nil {
+			if row.Payload != nil || row.WorkerTokenHash != nil || row.HelperTokenHash != nil {
 				t.Fatal("terminal credentials retained")
 			}
 			coord.mu.Lock()

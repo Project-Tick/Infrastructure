@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.0.0 — in development
+## 3.0.0 - in development
 
 - Rebuilt the foundation as a Go modular monolith with an embedded Vue/Pajamas frontend.
 - Added PostgreSQL migrations and GitLab OAuth identity/session management.
@@ -10,3 +10,8 @@
 - Added GitHub OIDC authentication, job-scoped worker credentials, upstream Bash generation, isolated Linux container execution and masked live traces.
 - Added administrator-only execution and runner dashboards with light and dark themes.
 - Added canonical GitLab CLA document import, versioned ICLA/CCLA signatures, a signing view, administrator export, and audit events.
+- Added persistent loopback-only local UI preview login.
+- Added official Runner helper artifact/report uploads, dependency extraction, scoped shared caches, Linux services and image pull policies.
+- Added GitLab MR CLA policies with Ultimate external checks and CE commit-status fallback.
+- Added the Foreman build, RPM and Pages pipeline and protected-branch RPM updater.
+- Added independent Docker, Linux shell, Windows and macOS runner profiles, scoped GitLab runner registration, OAuth-verified CLA authors, and an Omnibus packaging project with Cinc and systemd management.

@@ -204,6 +204,50 @@ paths:
       responses:
         "200": {description: Recent audit events}
         "403": {description: Administrator required}
+  /api/v1/webhooks/gitlab:
+    post:
+      summary: Queue authenticated GitLab merge-request CLA checks
+      responses:
+        "202": {description: Webhook accepted}
+        "401": {description: Invalid webhook secret}
+  /api/v1/executions/{id}/artifacts/{index}/api/v4/jobs/{jobID}/artifacts:
+    post:
+      summary: Forward official helper artifact uploads
+      security: [{helperToken: []}]
+      parameters:
+        - {$ref: "#/components/parameters/executionID"}
+        - {name: index, in: path, required: true, schema: {type: integer}}
+        - {name: jobID, in: path, required: true, schema: {type: integer}}
+      responses:
+        "201": {description: Artifact uploaded}
+        "409": {description: Artifact conflict}
+  /api/v1/executions/{id}/dependencies/api/v4/jobs/{jobID}/artifacts:
+    get:
+      summary: Download an authorized job dependency artifact
+      security: [{helperToken: []}]
+      parameters:
+        - {$ref: "#/components/parameters/executionID"}
+        - {name: jobID, in: path, required: true, schema: {type: integer}}
+      responses:
+        "200": {description: Dependency archive}
+        "404": {description: Dependency unavailable}
+  /api/v1/executions/{id}/cache/{index}/{alternate}:
+    parameters:
+      - {$ref: "#/components/parameters/executionID"}
+      - {name: index, in: path, required: true, schema: {type: integer}}
+      - {name: alternate, in: path, required: true, schema: {type: integer}}
+    get:
+      summary: Download an allowed cache key
+      security: [{helperBearer: []}]
+      responses:
+        "200": {description: Cached archive}
+        "404": {description: Cache miss}
+    put:
+      summary: Save the primary cache archive
+      security: [{helperBearer: []}]
+      responses:
+        "200": {description: Cache stored}
+        "507": {description: Cache quota exhausted}
 components:
   parameters:
     executionID:
@@ -215,3 +259,5 @@ components:
     session: {type: apiKey, in: cookie, name: foreman_session}
     workerOIDC: {type: http, scheme: bearer, bearerFormat: JWT}
     executionToken: {type: http, scheme: bearer}
+    helperToken: {type: apiKey, in: header, name: JOB-TOKEN}
+    helperBearer: {type: http, scheme: bearer}

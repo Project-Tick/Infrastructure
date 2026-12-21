@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/runner/manager"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/runner/upstream"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/scheduler"
+	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/updater"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/migrations"
 )
 
@@ -36,23 +38,44 @@ func main() {
 
 func run() error {
 	path := flag.String("config", "/etc/foreman/config.yaml", "YAML configuration file")
+	updateLastJob := flag.String("update-last-job", "", "path to the installed package job marker")
+	updateOutput := flag.String("update-output", "", "directory for the downloaded RPM")
+	localPreview := flag.Bool("local-preview", false, "enable a loopback-only development login")
 	flag.Parse()
-	if flag.NArg() != 1 || (flag.Arg(0) != "serve" && flag.Arg(0) != "migrate" && flag.Arg(0) != "verify-runner" && flag.Arg(0) != "sync-cla") {
-		return fmt.Errorf("usage: foreman [-config path] serve|migrate|verify-runner|sync-cla")
+	if flag.NArg() != 1 || (flag.Arg(0) != "serve" && flag.Arg(0) != "migrate" && flag.Arg(0) != "verify-runner" && flag.Arg(0) != "sync-cla" && flag.Arg(0) != "fetch-update") {
+		return fmt.Errorf("usage: foreman [-config path] serve|migrate|verify-runner|sync-cla|fetch-update")
 	}
 	cfg, err := config.Load(*path)
 	if err != nil {
 		return err
 	}
 
+	if *localPreview {
+		address, _, err := net.SplitHostPort(cfg.HTTP.Address)
+		base, _ := url.Parse(cfg.HTTP.BaseURL)
+		if err != nil || net.ParseIP(address) == nil || !net.ParseIP(address).IsLoopback() || base.Scheme != "http" || net.ParseIP(base.Hostname()) == nil || !net.ParseIP(base.Hostname()).IsLoopback() || len(cfg.EnabledRunners()) > 0 || cfg.GitLab.OAuthClientID != "" || len(cfg.CLA.Policies) > 0 || cfg.Update.Enabled {
+			return fmt.Errorf("local preview requires loopback HTTP and disabled external integrations")
+		}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if flag.Arg(0) == "fetch-update" {
+		if *updateOutput == "" {
+			return fmt.Errorf("-update-output is required")
+		}
+		_, err := updater.Fetch(ctx, cfg, *updateOutput, *updateLastJob)
+		return err
+	}
 	poolConfig, err := pgxpool.ParseConfig(cfg.Database.URL)
 	if err != nil {
 		return fmt.Errorf("invalid database configuration")
 	}
-	if cfg.Runner.Enabled {
-		poolConfig.MaxConns = max(poolConfig.MaxConns, int32(2*cfg.Runner.MaxConcurrent+8))
+	totalConcurrency := 0
+	for _, profile := range cfg.EnabledRunners() {
+		totalConcurrency += profile.MaxConcurrent
+	}
+	if totalConcurrency > 0 {
+		poolConfig.MaxConns = max(poolConfig.MaxConns, int32(2*totalConcurrency+8))
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
@@ -77,18 +100,29 @@ func run() error {
 	}
 	upstream.SetVersion()
 	if flag.Arg(0) == "verify-runner" {
-		if err := cfg.ValidateRunnerIdentity(); err != nil {
-			return err
+		verified := 0
+		for _, profile := range cfg.RunnerProfiles() {
+			profileCfg := cfg.WithRunner(profile)
+			if profileCfg.GitLab.RunnerToken == "" {
+				continue
+			}
+			if err := profileCfg.ValidateRunnerIdentity(); err != nil {
+				return err
+			}
+			coordinator := upstream.NewForExecutor(cfg.GitLab.BaseURL, profileCfg.GitLab.RunnerToken, profile.SystemID, cfg.GitLab.APIToken, profile.Kind())
+			id, err := coordinator.Verify(ctx)
+			if err != nil {
+				return err
+			}
+			if err := database.New(pool).UpsertRunnerManager(ctx, database.UpsertRunnerManagerParams{SystemID: profile.SystemID, GitlabRunnerID: id, Executor: profile.Kind(), Tag: profile.RequiredTag()}); err != nil {
+				return err
+			}
+			slog.Info("GitLab runner verified", "runner_id", id, "system_id", profile.SystemID, "executor", profile.Kind())
+			verified++
 		}
-		coordinator := upstream.New(cfg.GitLab.BaseURL, cfg.GitLab.RunnerToken, cfg.Runner.SystemID, cfg.GitLab.APIToken)
-		id, err := coordinator.Verify(ctx)
-		if err != nil {
-			return err
+		if verified == 0 {
+			return fmt.Errorf("no runner authentication tokens configured")
 		}
-		if err := database.New(pool).UpsertRunnerManager(ctx, database.UpsertRunnerManagerParams{SystemID: cfg.Runner.SystemID, GitlabRunnerID: id}); err != nil {
-			return err
-		}
-		slog.Info("GitLab runner verified", "runner_id", id, "system_id", cfg.Runner.SystemID)
 		return nil
 	}
 	listener, err := net.Listen("tcp", cfg.HTTP.Address)
@@ -97,7 +131,7 @@ func run() error {
 	}
 	defer listener.Close()
 	var workerAPI *api.ExecutionAPI
-	if cfg.Runner.Enabled {
+	if profiles := cfg.EnabledRunners(); len(profiles) > 0 {
 		startupCtx, cancelStartup := context.WithTimeout(ctx, 90*time.Second)
 		defer cancelStartup()
 		dispatcher, err := github.New(cfg)
@@ -111,35 +145,62 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		coordinator := upstream.New(cfg.GitLab.BaseURL, cfg.GitLab.RunnerToken, cfg.Runner.SystemID, cfg.GitLab.APIToken)
-		runner, err := manager.New(pool, cfg, coordinator, dispatcher)
-		if err != nil {
+		for _, profile := range profiles {
+			profileCfg := cfg.WithRunner(profile)
+			coordinator := upstream.NewForExecutor(cfg.GitLab.BaseURL, profileCfg.GitLab.RunnerToken, profile.SystemID, cfg.GitLab.APIToken, profile.Kind())
+			runner, err := manager.New(pool, profileCfg, coordinator, dispatcher)
+			if err != nil {
+				return err
+			}
+			if workerAPI == nil {
+				workerAPI, err = api.NewExecutionAPI(pool, profileCfg, verifier, coordinator)
+			} else {
+				err = workerAPI.AddRunner(profile, coordinator)
+			}
+			if err != nil {
+				return err
+			}
+			if err := runner.Start(ctx); err != nil {
+				return err
+			}
+			pollCtx, stopPoll := context.WithCancel(ctx)
+			pollDone := make(chan struct{})
+			go func() { defer close(pollDone); runner.Run(pollCtx) }()
+			defer func() {
+				stopPoll()
+				<-pollDone
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				defer cancel()
+				if err := runner.Stop(shutdownCtx); err != nil {
+					slog.Warn("Runner shutdown incomplete")
+				}
+			}()
+		}
+	}
+
+	checks, err := cla.NewChecks(pool, cfg)
+	if err != nil {
+		return err
+	}
+	if checks != nil {
+		if err := checks.Start(ctx); err != nil {
 			return err
 		}
-		workerAPI, err = api.NewExecutionAPI(pool, cfg, verifier, coordinator)
-		if err != nil {
-			return err
-		}
-		if err := runner.Start(ctx); err != nil {
-			return err
-		}
-		pollCtx, stopPoll := context.WithCancel(ctx)
-		pollDone := make(chan struct{})
-		go func() { defer close(pollDone); runner.Run(pollCtx) }()
 		defer func() {
-			stopPoll()
-			<-pollDone
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			if err := runner.Stop(shutdownCtx); err != nil {
-				slog.Warn("Runner shutdown incomplete")
+			if err := checks.Stop(stopCtx); err != nil {
+				slog.Warn("CLA queue shutdown incomplete")
 			}
 		}()
 	}
-
+	auth := oauth.New(cfg, pool)
+	if *localPreview {
+		auth.EnableLocalPreview()
+	}
 	server := &http.Server{
 		Addr:              cfg.HTTP.Address,
-		Handler:           api.Router(pool, oauth.New(cfg, pool), workerAPI, cfg),
+		Handler:           api.Router(pool, auth, workerAPI, cfg, checks),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      100 * time.Second,

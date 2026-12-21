@@ -16,13 +16,13 @@ Coordinator operations: verify runner, request job, update job, PATCH trace, upl
 
 ## Execution
 
-For each GitLab job, persist execution state, dispatch one GitHub Actions workflow through a GitHub App, authenticate the hosted worker with GitHub OIDC, download job configuration and generated scripts, run shell/container commands, stream logs, transfer reports and finish the GitLab job. No custom executor binary, persistent GitHub repository secret or matrix. The `FOREMAN_RUNNER` variable selects an allowlisted host runner and defaults to an administrator-configured label. GitLab `image:` selects the Linux build container independently.
+For each GitLab job, persist execution state, dispatch one GitHub Actions workflow through a GitHub App, authenticate the hosted worker with GitHub OIDC, download job configuration and generated scripts, run shell/container commands, stream logs, transfer reports and finish the GitLab job. No custom executor binary, persistent GitHub repository secret or matrix. The `FOREMAN_RUNNER` variable selects an allowlisted host runner and defaults to an administrator-configured label. GitLab tags select one of four registrations: foreman (Docker), foreman-shell (Linux Bash), foreman-win32 (Windows PowerShell), and foreman-osx (macOS Bash). Each registration has its own stable identity and concurrency queue. GitLab `image:` selects the Linux build container independently; shell profiles reject images and services.
 
 Linux x86-64 and arm64, Windows and macOS are target platforms. Reconcile running jobs after restart using persistent execution state and the GitHub API.
 
 Trace protocol uses byte offsets, 64 KiB chunks, two-second submission, 15-second heartbeat, exponential retry, final flush and mandatory secret masking. Show command output in both GitHub Actions and GitLab.
 
-Artifact support targets build artifacts, dependencies, JUnit, coverage, code quality, dotenv, SAST, DAST, dependency scanning, container scanning, secret detection, CycloneDX. GitLab processes reports. Distributed cache is planned. The initial executor fails unsupported job capabilities before dispatch; it currently accepts ordinary script and after_script jobs on Ubuntu VM runners.
+Artifact support targets build artifacts, dependencies, JUnit, coverage, code quality, dotenv, SAST, DAST, dependency scanning, container scanning, secret detection, CycloneDX. GitLab processes reports. The pinned official Runner helper handles artifact archive/dependency operations and cache archiving. A central per-project/protected-ref cache store supports fallback keys and configured limits. Ubuntu VM jobs support containers and per-job Docker-network services. Unsupported capabilities are rejected explicitly before dispatch.
 
 ## Identity and security
 
@@ -47,16 +47,16 @@ The currently implemented HTTP surface is documented in `openapi.yaml`.
 
 ## Deployment
 
-Single binary `/usr/bin/foreman`, configuration `/etc/foreman/config.yaml`, state `/var/lib/foreman`, temporary artifacts `/var/lib/foreman/artifacts`, journald, port 8080 on loopback, licenses under `/usr/share/licenses/foreman`. PostgreSQL is the required external data service.
+Application binary `/opt/foreman/bin/foreman`, configuration `/etc/foreman/config.yaml`, state `/var/lib/foreman`, temporary artifacts `/var/lib/foreman/artifacts`, journald, port 8080 on loopback, licenses under `/opt/foreman/licenses`. Omnibus packages embed PostgreSQL and the Chef-compatible Cinc Client. The `foreman-ctl` command configures native systemd services. An existing PostgreSQL URL may be supplied.
 
 ## Milestones
 
 0. Archive previous code and back up the old database/CLA state.
 1. Foundation: implemented Go, migrations, PostgreSQL, OAuth, Pajamas, River, and an administrator execution dashboard.
 2. Runner integration: the official Runner v19.7.0 packages (commit `9436a8e29771a01adc66d3c73ce1d4781aa3e036`) provide verification, polling, status and trace. Job assignment and River queue insertion are transactional.
-3. GitHub: initial App dispatch, run ID recovery, OIDC authorization, runner selection and upstream Bash generation for isolated Linux containers are implemented.
-4. CI compatibility: initial persistent byte-offset trace masking, heartbeat, timeout and cancellation are implemented. Services, artifacts, reports, cache and broader shell and image compatibility are pending. Live GitLab/GitHub integration still requires configured accounts and verification.
-5. CLA management: versioned canonical-document import, ICLA/CCLA signature records, explicit agreement confirmation, administrator export and audit are implemented. Merge request external status checks, project/group policies and legacy record migration remain pending.
-6. Production security/integration tests, RPM, SELinux, deployment and migration.
+3. GitHub: initial App dispatch, run ID recovery, OIDC authorization, runner selection and upstream Bash and PowerShell generation for isolated build identities are implemented.
+4. CI compatibility: persistent masked traces, timeout/cancellation, services, official helper artifact/report transfers, cache and dependency handling are implemented for Linux VMs. Pages publication is delegated to GitLab. Wider platform and feature compatibility and live account integration remain pending.
+5. CLA management: versioned canonical-document import, ICLA/CCLA signature records, explicit agreement confirmation, administrator export and audit are implemented. Project/group MR policies, verified account lookup, Ultimate external checks and CE commit-status fallback are implemented. Historical-record migration remains pending.
+6. Native EL10 RPM packaging, systemd/Caddy deployment and protected-branch package updater are implemented. SELinux enforcing verification and real GitLab/GitHub self-CI remain pending.
 
 Open engineering questions: upstream dependency graph, shell generator independence, script isolation, secret masking, crash recovery, timeout synchronization, artifact formats, Windows/macOS shells, distributed cache and Foreman licensing.

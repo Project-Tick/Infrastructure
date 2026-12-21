@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+state=/var/lib/foreman-updater
+install -d -m 0700 "$state"
+exec 9>"$state/update.lock"
+flock -n 9 || exit 0
+work="$(mktemp -d "$state/.incoming-XXXXXXXX")"
+trap 'find "$work" -depth -delete' EXIT
+/usr/bin/foreman -config /etc/foreman/config.yaml -update-output "$work" -update-last-job "$state/last-job" fetch-update
+candidate="$work/foreman.rpm"
+[[ -f "$candidate" ]] || exit 0
+rpm -K --nosignature "$candidate"
+name="$(rpm -qp --qf '%{NAME} %{ARCH}' "$candidate")"
+[[ "$name" == "foreman x86_64" ]]
+next="$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$candidate")"
+current="$(rpm -q --qf '%{VERSION}-%{RELEASE}' foreman)"
+if [[ "$next" == "$current" ]]; then install -m 0600 "$work/job-id" "$state/last-job"; exit 0; fi
+previous="$state/active.rpm"
+[[ -f "$previous" ]] || { echo "Initial package backup missing"; exit 1; }
+rpm -U --test "$candidate"
+rpm -U "$candidate"
+if /usr/bin/foreman-ctl reconfigure &&
+   curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-connrefused --retry-all-errors --max-time 5 http://127.0.0.1:8080/-/readiness >/dev/null; then
+    install -m 0600 "$candidate" "$state/active.rpm.new"
+    mv -f "$state/active.rpm.new" "$previous"
+    install -m 0600 "$work/job-id" "$state/last-job"
+    printf 'Foreman updated to %s\n' "$next"
+else
+    rpm -U --oldpackage --replacepkgs "$previous"
+    /usr/bin/foreman-ctl reconfigure
+    exit 1
+fi

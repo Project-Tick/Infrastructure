@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,7 +33,7 @@ type Coordinator interface {
 }
 
 type Dispatcher interface {
-	Dispatch(context.Context, string, string) (int64, error)
+	Dispatch(context.Context, string, string, string) (int64, error)
 	FindRun(context.Context, string, time.Time) (int64, error)
 	Run(context.Context, int64) (github.Run, error)
 	Cancel(context.Context, int64) error
@@ -46,6 +47,7 @@ type Manager struct {
 	cipher      *execution.PayloadCipher
 	cfg         config.Config
 	queue       *river.Client[pgx.Tx]
+	queueName   string
 }
 
 type ExecutionArgs struct {
@@ -66,11 +68,12 @@ func New(pool *pgxpool.Pool, cfg config.Config, coordinator Coordinator, dispatc
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{pool: pool, queries: database.New(pool), coordinator: coordinator, dispatcher: dispatcher, cipher: cipher, cfg: cfg}
+	queueName := fmt.Sprintf("runner_%x", sha256.Sum256([]byte(cfg.Runner.SystemID)))[:31]
+	m := &Manager{queueName: queueName, pool: pool, queries: database.New(pool), coordinator: coordinator, dispatcher: dispatcher, cipher: cipher, cfg: cfg}
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &executionWorker{manager: m})
 	m.queue, err = river.NewClient(riverpgxv5.New(pool), &river.Config{
-		Workers: workers, Queues: map[string]river.QueueConfig{"default": {MaxWorkers: cfg.Runner.MaxConcurrent}},
+		Workers: workers, Queues: map[string]river.QueueConfig{queueName: {MaxWorkers: cfg.Runner.MaxConcurrent}},
 		JobTimeout: 3 * time.Minute,
 	})
 	if err != nil {
@@ -84,7 +87,7 @@ func (m *Manager) Verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return m.queries.UpsertRunnerManager(ctx, database.UpsertRunnerManagerParams{SystemID: m.cfg.Runner.SystemID, GitlabRunnerID: id})
+	return m.queries.UpsertRunnerManager(ctx, database.UpsertRunnerManagerParams{SystemID: m.cfg.Runner.SystemID, GitlabRunnerID: id, Executor: m.cfg.Runner.Kind(), Tag: m.cfg.Runner.RequiredTag()})
 }
 
 func (m *Manager) Start(ctx context.Context) error {
@@ -130,7 +133,7 @@ func (m *Manager) PollOnce(ctx context.Context) error {
 	// Serialize requests across processes using the same database. An
 	// execution consumes a concurrency slot as soon as it is persisted.
 	var locked bool
-	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(31003002)").Scan(&locked); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1,31003002))", m.cfg.Runner.SystemID).Scan(&locked); err != nil {
 		return err
 	}
 	if !locked {
@@ -142,7 +145,7 @@ func (m *Manager) PollOnce(ctx context.Context) error {
 		return err
 	}
 	for _, record := range records {
-		if _, err := m.queue.InsertTx(ctx, tx, ExecutionArgs{ID: record.ID}, nil); err != nil {
+		if _, err := m.queue.InsertTx(ctx, tx, ExecutionArgs{ID: record.ID}, &river.InsertOpts{Queue: m.queueName, UniqueOpts: river.UniqueOpts{ByArgs: true}}); err != nil {
 			return err
 		}
 	}
@@ -162,7 +165,7 @@ func (m *Manager) PollOnce(ctx context.Context) error {
 	}
 
 	id := execution.NewID()
-	label, reason := m.selectRunner(job)
+	label, reason := m.selectRunner(job, id)
 	payload, err := m.cipher.Seal(id, job)
 	if err != nil {
 		return err
@@ -179,7 +182,7 @@ func (m *Manager) PollOnce(ctx context.Context) error {
 		ID: id, GitlabJobID: job.ID, GitlabProjectID: job.JobInfo.ProjectID,
 		GitlabPipelineID: job.JobInfo.PipelineID, RunnerSystemID: m.cfg.Runner.SystemID,
 		JobName: job.JobInfo.Name, RunnerLabel: label, Payload: payload, FailureReason: reason,
-		DeadlineAt: pgtype.Timestamptz{Time: time.Now().Add(timeout), Valid: true},
+		Executor: m.cfg.Runner.Kind(), DeadlineAt: pgtype.Timestamptz{Time: time.Now().Add(timeout), Valid: true},
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return tx.Commit(saveCtx)
@@ -187,13 +190,13 @@ func (m *Manager) PollOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err := m.queue.InsertTx(saveCtx, tx, ExecutionArgs{ID: record.ID}, nil); err != nil {
+	if _, err := m.queue.InsertTx(saveCtx, tx, ExecutionArgs{ID: record.ID}, &river.InsertOpts{Queue: m.queueName, UniqueOpts: river.UniqueOpts{ByArgs: true}}); err != nil {
 		return err
 	}
 	return tx.Commit(saveCtx)
 }
 
-func (m *Manager) selectRunner(job *spec.Job) (string, string) {
+func (m *Manager) selectRunner(job *spec.Job, id string) (string, string) {
 	label := m.cfg.Runner.DefaultLabel
 	for i := len(job.Variables) - 1; i >= 0; i-- {
 		v := job.Variables[i]
@@ -208,13 +211,17 @@ func (m *Manager) selectRunner(job *spec.Job) (string, string) {
 		}
 		break
 	}
-	if !slices.Contains(m.cfg.Runner.AllowedProjectIDs, job.JobInfo.ProjectID) {
+	if len(m.cfg.Runner.AllowedProjectIDs) > 0 && !slices.Contains(m.cfg.Runner.AllowedProjectIDs, job.JobInfo.ProjectID) {
 		return m.cfg.Runner.DefaultLabel, "project_not_allowed"
 	}
-	if !slices.Contains(m.cfg.Runner.AllowedLabels, label) {
+	// Older coordinators omit tag_list. The registration remains the source of tag matching.
+	if job.JobInfo.TagList != nil && !slices.Contains(job.JobInfo.TagList, m.cfg.Runner.RequiredTag()) {
+		return m.cfg.Runner.DefaultLabel, "runner_tag_mismatch"
+	}
+	if !slices.Contains(m.cfg.Runner.AllowedLabels, label) || !m.cfg.Runner.SupportsLabel(label) {
 		return m.cfg.Runner.DefaultLabel, "runner_label_not_allowed"
 	}
-	if _, err := upstream.ValidateJob(job, label, m.cfg.GitLab.BaseURL); err != nil {
+	if _, err := upstream.ValidateForExecutor(job, label, m.cfg.GitLab.BaseURL, m.cfg.Runner.Kind(), id); err != nil {
 		return label, err.Error()
 	}
 	return label, ""

@@ -111,7 +111,7 @@ type Confirmation struct {
 
 func (s *Service) Sign(ctx context.Context, user database.GetSessionUserRow, confirmation Confirmation) (database.ClaSignature, error) {
 	org := strings.TrimSpace(confirmation.Organization)
-	if !confirmation.Consent || confirmation.AgreementID <= 0 || len(confirmation.SHA256) != 64 || len(org) > 256 {
+	if user.GitlabID <= 0 || !confirmation.Consent || confirmation.AgreementID <= 0 || len(confirmation.SHA256) != 64 || len(org) > 256 {
 		return database.ClaSignature{}, ErrInvalidSignature
 	}
 	tx, err := s.pool.Begin(ctx)

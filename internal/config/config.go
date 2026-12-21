@@ -20,6 +20,68 @@ type AgreementSource struct {
 	Path    string `yaml:"path"`
 }
 
+type CLAPolicy struct {
+	ProjectID             int64   `yaml:"project_id"`
+	GroupPath             string  `yaml:"group_path"`
+	BypassUserIDs         []int64 `yaml:"bypass_user_ids"`
+	CorporateOrganization string  `yaml:"corporate_organization"`
+	CorporateMemberIDs    []int64 `yaml:"corporate_member_ids"`
+	ExternalStatusCheckID int64   `yaml:"external_status_check_id"`
+}
+
+type RunnerConfig struct {
+	Token             string   `yaml:"token"`
+	Executor          string   `yaml:"executor"`
+	Tag               string   `yaml:"tag"`
+	Enabled           bool     `yaml:"enabled"`
+	SystemID          string   `yaml:"system_id"`
+	AllowedProjectIDs []int64  `yaml:"allowed_project_ids"`
+	AllowedLabels     []string `yaml:"allowed_labels"`
+	DefaultLabel      string   `yaml:"default_label"`
+	MaxConcurrent     int      `yaml:"max_concurrent"`
+	PayloadKey        string   `yaml:"payload_key"`
+	CacheDirectory    string   `yaml:"cache_directory"`
+	ArtifactDirectory string   `yaml:"artifact_directory"`
+	MaxTransferBytes  int64    `yaml:"max_transfer_bytes"`
+	MaxCacheBytes     int64    `yaml:"max_cache_bytes"`
+}
+
+func (r RunnerConfig) Kind() string {
+	if r.Executor == "" {
+		return "docker"
+	}
+	return r.Executor
+}
+
+func (r RunnerConfig) RequiredTag() string {
+	if r.Tag != "" {
+		return r.Tag
+	}
+	switch r.Kind() {
+	case "shell":
+		return "foreman-shell"
+	case "windows":
+		return "foreman-win32"
+	case "macos":
+		return "foreman-osx"
+	default:
+		return "foreman"
+	}
+}
+
+func (r RunnerConfig) SupportsLabel(label string) bool {
+	switch r.Kind() {
+	case "docker", "shell":
+		return strings.HasPrefix(label, "ubuntu-") && label != "ubuntu-slim"
+	case "windows":
+		return strings.HasPrefix(label, "windows-")
+	case "macos":
+		return strings.HasPrefix(label, "macos-")
+	default:
+		return false
+	}
+}
+
 type Config struct {
 	HTTP struct {
 		Address string `yaml:"address"`
@@ -42,16 +104,16 @@ type Config struct {
 	} `yaml:"gitlab"`
 	CLA struct {
 		Agreements []AgreementSource `yaml:"agreements"`
+		Policies   []CLAPolicy       `yaml:"policies"`
 	} `yaml:"cla"`
-	Runner struct {
-		Enabled           bool     `yaml:"enabled"`
-		SystemID          string   `yaml:"system_id"`
-		AllowedProjectIDs []int64  `yaml:"allowed_project_ids"`
-		AllowedLabels     []string `yaml:"allowed_labels"`
-		DefaultLabel      string   `yaml:"default_label"`
-		MaxConcurrent     int      `yaml:"max_concurrent"`
-		PayloadKey        string   `yaml:"payload_key"`
-	} `yaml:"runner"`
+	Runner  RunnerConfig   `yaml:"runner"`
+	Runners []RunnerConfig `yaml:"runners"`
+	Update  struct {
+		Enabled   bool   `yaml:"enabled"`
+		ProjectID int64  `yaml:"project_id"`
+		Ref       string `yaml:"ref"`
+		Job       string `yaml:"job"`
+	} `yaml:"update"`
 	GitHub struct {
 		AppID               string `yaml:"app_id"`
 		InstallationID      string `yaml:"installation_id"`
@@ -88,6 +150,9 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("database.url is required")
 	}
 	cfg.HTTP.BaseURL = strings.TrimRight(cfg.HTTP.BaseURL, "/")
+	if cfg.GitHub.OIDCAudience == "" {
+		cfg.GitHub.OIDCAudience = cfg.HTTP.BaseURL
+	}
 	cfg.GitLab.BaseURL = strings.TrimRight(cfg.GitLab.BaseURL, "/")
 	for name, value := range map[string]string{"http.base_url": cfg.HTTP.BaseURL, "gitlab.base_url": cfg.GitLab.BaseURL} {
 		parsed, err := url.Parse(value)
@@ -101,12 +166,87 @@ func Load(path string) (Config, error) {
 	if (cfg.GitLab.OAuthClientID == "") != (cfg.GitLab.OAuthClientSecret == "") {
 		return Config{}, fmt.Errorf("both GitLab OAuth credentials must be configured")
 	}
-	if cfg.Runner.Enabled {
+	cfg.Runner = runnerDefaults(cfg.Runner)
+	if len(cfg.Runners) > 0 {
+		seen := map[string]bool{}
+		seenTokens := map[string]bool{}
+		for i, profile := range cfg.Runners {
+			if profile.CacheDirectory == "" {
+				profile.CacheDirectory = cfg.Runner.CacheDirectory
+			}
+			if profile.ArtifactDirectory == "" {
+				profile.ArtifactDirectory = cfg.Runner.ArtifactDirectory
+			}
+			if profile.MaxTransferBytes == 0 {
+				profile.MaxTransferBytes = cfg.Runner.MaxTransferBytes
+			}
+			if profile.MaxCacheBytes == 0 {
+				profile.MaxCacheBytes = cfg.Runner.MaxCacheBytes
+			}
+			profile = runnerDefaults(profile)
+			if profile.PayloadKey == "" {
+				profile.PayloadKey = cfg.Runner.PayloadKey
+			}
+			if profile.SystemID == "" || seen[profile.SystemID] {
+				return Config{}, fmt.Errorf("runner profiles require unique system IDs")
+			}
+			seen[profile.SystemID] = true
+			cfg.Runners[i] = profile
+			if profile.Enabled {
+				if profile.Token == "" || seenTokens[profile.Token] {
+					return Config{}, fmt.Errorf("enabled runner profiles require distinct authentication tokens")
+				}
+				seenTokens[profile.Token] = true
+				if err := cfg.WithRunner(profile).ValidateRunner(); err != nil {
+					return Config{}, err
+				}
+			}
+		}
+	} else if cfg.Runner.Enabled {
 		if err := cfg.ValidateRunner(); err != nil {
 			return Config{}, err
 		}
 	}
 	return cfg, nil
+}
+
+func runnerDefaults(r RunnerConfig) RunnerConfig {
+	r.Tag = r.RequiredTag()
+	if r.CacheDirectory == "" {
+		r.CacheDirectory = "/var/lib/foreman/cache"
+	}
+	if r.ArtifactDirectory == "" {
+		r.ArtifactDirectory = "/var/lib/foreman/artifacts"
+	}
+	if r.MaxTransferBytes == 0 {
+		r.MaxTransferBytes = 512 << 20
+	}
+	if r.MaxCacheBytes == 0 {
+		r.MaxCacheBytes = 4 << 30
+	}
+	return r
+}
+
+func (cfg Config) RunnerProfiles() []RunnerConfig {
+	if len(cfg.Runners) > 0 {
+		return cfg.Runners
+	}
+	profile := cfg.Runner
+	if profile.Token == "" {
+		profile.Token = cfg.GitLab.RunnerToken
+	}
+	return []RunnerConfig{profile}
+}
+
+func (cfg Config) EnabledRunners() []RunnerConfig {
+	profiles := slices.Clone(cfg.RunnerProfiles())
+	return slices.DeleteFunc(profiles, func(r RunnerConfig) bool { return !r.Enabled })
+}
+
+func (cfg Config) WithRunner(profile RunnerConfig) Config {
+	cfg.Runner = profile
+	cfg.GitLab.RunnerToken = profile.Token
+	return cfg
 }
 
 func (cfg Config) ValidateRunner() error {
@@ -120,8 +260,8 @@ func (cfg Config) ValidateRunner() error {
 	if cfg.Runner.MaxConcurrent < 1 || cfg.Runner.MaxConcurrent > 32 {
 		return fmt.Errorf("runner.max_concurrent must be between 1 and 32")
 	}
-	if len(cfg.Runner.AllowedProjectIDs) == 0 || !slices.Contains(cfg.Runner.AllowedLabels, cfg.Runner.DefaultLabel) || cfg.Runner.DefaultLabel == "" {
-		return fmt.Errorf("runner project and label allowlists and an allowed default label are required")
+	if !slices.Contains(cfg.Runner.AllowedLabels, cfg.Runner.DefaultLabel) || cfg.Runner.DefaultLabel == "" {
+		return fmt.Errorf("runner label allowlist and an allowed default label are required")
 	}
 	for _, id := range cfg.Runner.AllowedProjectIDs {
 		if id <= 0 {
@@ -132,12 +272,21 @@ func (cfg Config) ValidateRunner() error {
 		if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`).MatchString(label) {
 			return fmt.Errorf("invalid runner label")
 		}
+		if !cfg.Runner.SupportsLabel(label) && !(label == "ubuntu-slim" && (cfg.Runner.Kind() == "docker" || cfg.Runner.Kind() == "shell")) {
+			return fmt.Errorf("runner label does not match executor platform")
+		}
+	}
+	if cfg.Runner.MaxTransferBytes < 1 || cfg.Runner.MaxCacheBytes < cfg.Runner.MaxTransferBytes {
+		return fmt.Errorf("invalid runner storage limits")
+	}
+	if !cfg.Runner.SupportsLabel(cfg.Runner.DefaultLabel) {
+		return fmt.Errorf("default runner label is unsupported for executor")
 	}
 	return nil
 }
 
 func (cfg Config) ValidateRunnerIdentity() error {
-	if cfg.GitLab.RunnerToken == "" || !regexp.MustCompile(`^[sm]_[a-zA-Z0-9]{1,62}$`).MatchString(cfg.Runner.SystemID) {
+	if (cfg.Runner.Token == "" && cfg.GitLab.RunnerToken == "") || !regexp.MustCompile(`^[sm]_[a-zA-Z0-9]{1,62}$`).MatchString(cfg.Runner.SystemID) {
 		return fmt.Errorf("gitlab.runner_token and a stable runner.system_id are required")
 	}
 	return nil

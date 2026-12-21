@@ -22,10 +22,10 @@ DELETE FROM sessions WHERE token_hash = $1;
 DELETE FROM sessions WHERE expires_at <= now();
 
 -- name: UpsertRunnerManager :exec
-INSERT INTO runner_managers (system_id, gitlab_runner_id)
-VALUES ($1, $2)
+INSERT INTO runner_managers (system_id, gitlab_runner_id, executor, tag)
+VALUES ($1, $2, $3, $4)
 ON CONFLICT (system_id) DO UPDATE SET
-    gitlab_runner_id = EXCLUDED.gitlab_runner_id, verified_at = now();
+    gitlab_runner_id = EXCLUDED.gitlab_runner_id, verified_at = now(), executor = EXCLUDED.executor, tag = EXCLUDED.tag;
 
 -- name: CountActiveExecutions :one
 SELECT count(*) FROM executions
@@ -34,8 +34,8 @@ WHERE runner_system_id = $1 AND state NOT IN ('succeeded', 'failed', 'canceled')
 -- name: CreateExecution :one
 INSERT INTO executions (
     id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id,
-    job_name, runner_label, payload, failure_reason, deadline_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+    job_name, runner_label, payload, failure_reason, deadline_at, executor
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 ON CONFLICT (gitlab_job_id) DO NOTHING
 RETURNING *;
 
@@ -58,7 +58,7 @@ WHERE id = $1 AND state = 'dispatching';
 -- name: FinishExecution :execrows
 UPDATE executions
 SET state = sqlc.arg(next_state), failure_reason = sqlc.arg(failure_reason),
-    payload = NULL, worker_token_hash = NULL, worker_token_expires_at = NULL,
+    payload = NULL, worker_token_hash = NULL, helper_token_hash = NULL, worker_token_expires_at = NULL,
     trace_pending = NULL, trace_last_output = NULL, updated_at = now()
 WHERE id = sqlc.arg(id) AND state = sqlc.arg(previous_state);
 
@@ -68,13 +68,13 @@ WHERE id = $1 AND state NOT IN ('succeeded', 'failed', 'canceled');
 
 -- name: ListExecutionSummaries :many
 SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, job_name,
-       runner_label, state, github_run_id, failure_reason, created_at, updated_at
+       runner_label, state, github_run_id, failure_reason, created_at, updated_at, executor
 FROM executions
 ORDER BY created_at DESC LIMIT 100;
 
 -- name: AuthorizeExecutionWorker :execrows
 UPDATE executions SET state = 'running', worker_token_hash = sqlc.arg(token_hash),
-    worker_token_expires_at = sqlc.arg(expires_at), oidc_jti_hash = sqlc.arg(jti_hash),
+    worker_token_expires_at = sqlc.arg(expires_at), helper_token_hash = sqlc.arg(helper_hash), oidc_jti_hash = sqlc.arg(jti_hash),
     updated_at = now()
 WHERE id = sqlc.arg(id) AND github_run_id = sqlc.arg(run_id)
   AND state IN ('dispatched', 'running') AND deadline_at > now()
@@ -156,3 +156,39 @@ VALUES ($1, $2, $3, $4);
 
 -- name: ListAuditEvents :many
 SELECT * FROM audit_events ORDER BY id DESC LIMIT 100;
+
+-- name: GetHelperExecution :one
+SELECT * FROM executions
+WHERE id = $1 AND state = 'running' AND helper_token_hash = $2 AND worker_token_expires_at > now();
+
+-- name: GetArtifactReceipt :one
+SELECT sha256 FROM execution_artifacts WHERE execution_id = $1 AND artifact_index = $2;
+
+-- name: RecordArtifactReceipt :exec
+INSERT INTO execution_artifacts(execution_id, artifact_index, sha256)
+VALUES ($1,$2,$3) ON CONFLICT DO NOTHING;
+
+-- name: HasActiveICLA :one
+SELECT EXISTS(
+    SELECT 1 FROM cla_signatures s JOIN cla_agreements a ON a.id=s.agreement_id
+    WHERE s.gitlab_user_id=$1 AND a.kind='icla' AND a.active
+);
+
+-- name: HasActiveCCLA :one
+SELECT EXISTS(
+    SELECT 1 FROM cla_signatures s JOIN cla_agreements a ON a.id=s.agreement_id
+    WHERE s.organization=$1 AND s.authority_confirmed AND a.kind='ccla' AND a.active
+);
+
+-- name: DeleteVerifiedEmails :exec
+DELETE FROM verified_gitlab_emails WHERE gitlab_id = $1;
+
+-- name: AddVerifiedEmail :exec
+INSERT INTO verified_gitlab_emails (gitlab_id, email_hash) VALUES ($1, $2);
+
+-- name: ResolveVerifiedEmail :one
+SELECT count(*) AS matches, COALESCE(min(gitlab_id), 0)::bigint AS gitlab_id
+FROM verified_gitlab_emails WHERE email_hash = $1;
+
+-- name: ListObservedProjectIDs :many
+SELECT DISTINCT gitlab_project_id FROM executions;

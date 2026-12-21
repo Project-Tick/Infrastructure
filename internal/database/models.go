@@ -67,6 +67,15 @@ type Execution struct {
 	TraceFinalized       bool               `json:"trace_finalized"`
 	TraceCrc             int64              `json:"trace_crc"`
 	ExitCode             pgtype.Int4        `json:"exit_code"`
+	HelperTokenHash      []byte             `json:"helper_token_hash"`
+	Executor             string             `json:"executor"`
+}
+
+type ExecutionArtifact struct {
+	ExecutionID   string             `json:"execution_id"`
+	ArtifactIndex int32              `json:"artifact_index"`
+	Sha256        string             `json:"sha256"`
+	UploadedAt    pgtype.Timestamptz `json:"uploaded_at"`
 }
 
 type ExecutionOidcNonce struct {
@@ -78,6 +87,8 @@ type RunnerManager struct {
 	SystemID       string             `json:"system_id"`
 	GitlabRunnerID int64              `json:"gitlab_runner_id"`
 	VerifiedAt     pgtype.Timestamptz `json:"verified_at"`
+	Executor       string             `json:"executor"`
+	Tag            string             `json:"tag"`
 }
 
 type Session struct {
@@ -91,4 +102,9 @@ type User struct {
 	Username    string             `json:"username"`
 	DisplayName string             `json:"display_name"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+}
+
+type VerifiedGitlabEmail struct {
+	GitlabID  int64  `json:"gitlab_id"`
+	EmailHash []byte `json:"email_hash"`
 }

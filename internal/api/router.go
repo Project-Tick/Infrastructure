@@ -10,11 +10,12 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/auth/oauth"
+	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/cla"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/internal/config"
 	"gitlab.projecttick.org/pt/infrastructure/foreman/web"
 )
 
-func Router(pool *pgxpool.Pool, auth *oauth.GitLab, executions *ExecutionAPI, cfg config.Config) http.Handler {
+func Router(pool *pgxpool.Pool, auth *oauth.GitLab, executions *ExecutionAPI, cfg config.Config, checks *cla.Checks) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID, middleware.Recoverer)
 	r.Use(func(next http.Handler) http.Handler {
@@ -40,9 +41,11 @@ func Router(pool *pgxpool.Pool, auth *oauth.GitLab, executions *ExecutionAPI, cf
 	r.Get("/auth/gitlab", auth.Login)
 	r.Get("/auth/gitlab/callback", auth.Callback)
 	r.Post("/auth/logout", auth.Logout)
+	r.Post("/auth/local-preview", auth.PreviewLogin)
 	r.Get("/api/v1/session", auth.Session)
 	overviewRoutes(r, pool, auth, cfg)
 	claRoutes(r, pool, auth, cfg)
+	r.Post("/api/v1/webhooks/gitlab", gitlabWebhook(cfg, checks))
 	if executions != nil {
 		executions.Routes(r)
 	}

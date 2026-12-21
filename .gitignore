@@ -7,3 +7,7 @@
 *.pem
 *.key
 /config.yaml
+
+/packaging/omnibus/.bundle/
+/packaging/omnibus/pkg/
+/packaging/omnibus/local/

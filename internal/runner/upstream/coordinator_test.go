@@ -78,3 +78,40 @@ func TestGenerateBashScript(t *testing.T) {
 		t.Fatal("unsafe generated script")
 	}
 }
+
+func TestExecutorPlatforms(t *testing.T) {
+	job := &spec.Job{
+		ID: 42, Token: "job-token", JobScopedRunnerToken: "manager-only",
+		GitInfo: spec.GitInfo{RepoURL: "https://gitlab.example.org/group/project.git", Sha: strings.Repeat("a", 40)},
+		Steps:   spec.Steps{{Name: spec.StepNameScript, Script: []string{"echo hello"}}},
+	}
+	for _, tc := range []struct {
+		executor, label, workspace string
+	}{
+		{"docker", "ubuntu-24.04", "/workspace"},
+		{"shell", "ubuntu-24.04", "/tmp/foreman-job-execution/workspace"},
+		{"macos", "macos-latest", "/tmp/foreman-job-execution/workspace"},
+		{"windows", "windows-latest", "C:/foreman-job-execution/workspace"},
+	} {
+		t.Run(tc.executor, func(t *testing.T) {
+			cfg, err := ValidateForExecutor(job, tc.label, "https://gitlab.example.org", tc.executor, "execution")
+			if err != nil || cfg.Workspace != tc.workspace {
+				t.Fatalf("job validation: %v, workspace %q", err, cfg.Workspace)
+			}
+			script, err := ScriptForExecutor(context.Background(), job, common.StepToBuildStage(job.Steps[0]), "", tc.executor, "execution")
+			if err != nil || !strings.Contains(script, "echo hello") || strings.Contains(script, "manager-only") {
+				t.Fatalf("invalid generated script: %v", err)
+			}
+			if tc.executor != "docker" {
+				withImage := *job
+				withImage.Image.Name = "fedora:43"
+				if _, err := ValidateForExecutor(&withImage, tc.label, "https://gitlab.example.org", tc.executor, "execution"); err == nil {
+					t.Fatal("shell executor accepted a container image")
+				}
+			}
+			if _, err := ValidateForExecutor(job, "self-hosted", "https://gitlab.example.org", tc.executor, "execution"); err == nil {
+				t.Fatal("executor accepted incompatible label")
+			}
+		})
+	}
+}

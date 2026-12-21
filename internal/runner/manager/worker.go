@@ -98,7 +98,7 @@ func (w *executionWorker) Work(ctx context.Context, task *river.Job[ExecutionArg
 			return err
 		}
 		rec.State = "dispatching"
-		runID, err := m.dispatcher.Dispatch(ctx, rec.ID, rec.RunnerLabel)
+		runID, err := m.dispatcher.Dispatch(ctx, rec.ID, rec.RunnerLabel, rec.Executor)
 		if err != nil {
 			var apiErr *github.APIError
 			if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 && apiErr.Status != 429 {

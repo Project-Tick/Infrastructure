@@ -2,17 +2,18 @@
 Description=Foreman
 After=network-online.target postgresql.service
 Wants=network-online.target
-Requires=postgresql.service
 
 [Service]
 Type=simple
 User=foreman
 Group=foreman
-ExecStartPre=/usr/bin/foreman -config /etc/foreman/config.yaml migrate
-ExecStart=/usr/bin/foreman -config /etc/foreman/config.yaml serve
+ExecStartPre=/opt/foreman/bin/foreman -config /etc/foreman/config.yaml migrate
+ExecStart=/opt/foreman/bin/foreman -config /etc/foreman/config.yaml serve
 Restart=on-failure
+RestartSec=5s
 TimeoutStopSec=150s
 StateDirectory=foreman
+StateDirectoryMode=0750
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

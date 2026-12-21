@@ -11,33 +11,69 @@ import (
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
+	"gitlab.com/gitlab-org/gitlab-runner/executors"
 	"gitlab.com/gitlab-org/gitlab-runner/network"
 )
 
 const Version = "19.7.0"
 
 type Coordinator struct {
-	client       *network.GitLabClient
-	config       common.RunnerConfig
-	apiToken     string
-	statusClient *http.Client
+	client         *network.GitLabClient
+	transferClient *network.GitLabClient
+	config         common.RunnerConfig
+	apiToken       string
+	statusClient   *http.Client
 }
 
 func New(baseURL, token, systemID, apiToken string) *Coordinator {
+	return NewForExecutor(baseURL, token, systemID, apiToken, "docker")
+}
+
+func NewForExecutor(baseURL, token, systemID, apiToken, executor string) *Coordinator {
 	timeout := 75 * time.Second
 	headerTimeout := 65 * time.Second
+	transferTimeout := 10 * time.Minute
+	runnerExecutor, shell := "shell", "bash"
+	if executor == "docker" {
+		runnerExecutor = "docker"
+	}
+	if executor == "windows" {
+		shell = "pwsh"
+	}
 	return &Coordinator{
-		apiToken: apiToken, statusClient: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		client: network.NewGitLabClient(network.WithHttpClientOptions(network.HttpClientOptions{
+		transferClient: network.NewGitLabClient(network.WithHttpClientOptions(network.HttpClientOptions{Timeout: &transferTimeout, ResponseHeaderTimeout: &transferTimeout})),
+		apiToken:       apiToken, statusClient: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		client: network.NewGitLabClient(network.WithExecutorProviderFunc(func(string) common.ExecutorProvider {
+			return executors.DefaultExecutorProvider{FeaturesUpdater: func(f *common.FeaturesInfo) {
+				f.Variables = true
+				f.Artifacts = true
+				f.Cache = true
+				f.FallbackCacheKeys = true
+				f.UploadMultipleArtifacts = true
+				f.UploadRawArtifacts = true
+				f.ArtifactsExclude = true
+				f.Refspecs = true
+				f.Masking = true
+				f.RawVariables = true
+				f.Image = executor == "docker"
+				f.Services = executor == "docker"
+				f.ServiceVariables = executor == "docker"
+				f.ServiceMultipleAliases = executor == "docker"
+				f.ReturnExitCode = true
+				f.JobInputs = false
+				f.CancelGracefully = false
+				f.TraceReset = false
+			}}
+		}), network.WithHttpClientOptions(network.HttpClientOptions{
 			Timeout: &timeout, ResponseHeaderTimeout: &headerTimeout,
 		})),
 		config: common.RunnerConfig{
-			Name: "Foreman", SystemID: systemID,
+			Name: "Foreman " + executor, SystemID: systemID,
 			RunnerCredentials: common.RunnerCredentials{
 				URL: baseURL, Token: token,
 			},
 			RunnerSettings: common.RunnerSettings{
-				Executor: "custom", DebugTraceDisabled: true,
+				Executor: runnerExecutor, Shell: shell, DebugTraceDisabled: true,
 			},
 		},
 	}

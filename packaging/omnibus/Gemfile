@@ -1,0 +1,4 @@
+source "https://rubygems.org"
+
+gem "omnibus", "9.0.24"
+gem "omnibus-software", "23.7.295"

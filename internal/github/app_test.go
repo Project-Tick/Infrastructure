@@ -46,7 +46,7 @@ func TestAppDispatchUsesScopedInstallationToken(t *testing.T) {
 				Ref    string            `json:"ref"`
 				Inputs map[string]string `json:"inputs"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.Ref != "main" || len(input.Inputs) != 2 || input.Inputs["execution_id"] != "execution-one" || input.Inputs["runner"] != "ubuntu-latest" {
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.Ref != "main" || len(input.Inputs) != 5 || input.Inputs["execution_id"] != "execution-one" || input.Inputs["runner"] != "ubuntu-latest" {
 				t.Error("incorrect workflow input")
 			}
 			if r.Header.Get("Authorization") != "Bearer temporary-installation-token" {
@@ -58,11 +58,11 @@ func TestAppDispatchUsesScopedInstallationToken(t *testing.T) {
 		}
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 	})}
-	id, err := app.Dispatch(context.Background(), "execution-one", "ubuntu-latest")
+	id, err := app.Dispatch(context.Background(), "execution-one", "ubuntu-latest", "docker")
 	if err != nil || id != 77 || requests != 2 {
 		t.Fatalf("dispatch failed: %v", err)
 	}
-	id, err = app.Dispatch(context.Background(), "execution-one", "ubuntu-latest")
+	id, err = app.Dispatch(context.Background(), "execution-one", "ubuntu-latest", "docker")
 	if err != nil || id != 77 || requests != 3 {
 		t.Fatal("installation access token was not reused")
 	}

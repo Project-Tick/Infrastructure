@@ -39,6 +39,11 @@ func overviewRoutes(r chi.Router, pool *pgxpool.Pool, auth *oauth.GitLab, cfg co
 				http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 				return
 			}
+			observed, err := q.ListObservedProjectIDs(r.Context())
+			if err != nil {
+				http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(struct {
 				Projects         int   `json:"projects"`
@@ -46,7 +51,7 @@ func overviewRoutes(r chi.Router, pool *pgxpool.Pool, auth *oauth.GitLab, cfg co
 				ActiveExecutions int64 `json:"active_executions"`
 				TotalExecutions  int64 `json:"total_executions"`
 				PollingEnabled   bool  `json:"polling_enabled"`
-			}{len(cfg.Runner.AllowedProjectIDs), counts.Runners, counts.ActiveExecutions, counts.TotalExecutions, cfg.Runner.Enabled})
+			}{projectCount(cfg, observed), counts.Runners, counts.ActiveExecutions, counts.TotalExecutions, len(cfg.EnabledRunners()) > 0})
 		})
 		r.Get("/api/v1/executions", func(w http.ResponseWriter, r *http.Request) {
 			rows, err := q.ListExecutionSummaries(r.Context())
@@ -73,4 +78,17 @@ func overviewRoutes(r chi.Router, pool *pgxpool.Pool, auth *oauth.GitLab, cfg co
 			json.NewEncoder(w).Encode(rows)
 		})
 	})
+}
+
+func projectCount(cfg config.Config, observed []int64) int {
+	ids := map[int64]bool{}
+	for _, id := range observed {
+		ids[id] = true
+	}
+	for _, profile := range cfg.RunnerProfiles() {
+		for _, id := range profile.AllowedProjectIDs {
+			ids[id] = true
+		}
+	}
+	return len(ids)
 }

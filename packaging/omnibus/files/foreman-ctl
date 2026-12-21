@@ -1,0 +1,80 @@
+#!/opt/foreman/embedded/bin/ruby
+require "omnibus-ctl"
+require "yaml"
+require "fileutils"
+
+class ForemanCtl < Omnibus::Ctl
+  def initialize
+    super("foreman", false)
+    %w[show-config reconfigure cleanse uninstall].each { |command| category_command_map.fetch("general").delete(command) }
+    add_command("reconfigure", "Converge Foreman configuration with Cinc Client", 2) do
+      exec("/opt/foreman/embedded/bin/cinc-client", "-z", "-c", "/opt/foreman/embedded/cookbooks/solo.rb", "-j", "/opt/foreman/embedded/cookbooks/dna.json")
+    end
+    add_command("service-list", "List managed systemd services", 1) do
+      puts "foreman"
+      puts "foreman-postgresql" if File.exist?("/etc/systemd/system/foreman-postgresql.service")
+      puts "foreman-update.timer" if File.exist?("/etc/systemd/system/foreman-update.timer")
+    end
+    %w[start stop restart status].each do |action|
+      add_command(action, "#{action.capitalize} Foreman services through systemd", 2) do |_, service|
+        units = service ? [service] : ["foreman"]
+        units << "foreman-postgresql" if service.nil? && File.exist?("/etc/systemd/system/foreman-postgresql.service")
+        abort "Unknown service" unless units.all? { |unit| %w[foreman foreman-postgresql foreman-update.timer].include?(unit) }
+        units = units.map { |unit| unit.end_with?(".timer") ? unit : "#{unit}.service" }
+        exec("systemctl", action, *units)
+      end
+    end
+    add_command("enable-updates", "Save the installed RPM and enable protected-branch updates", 2) do |_, package|
+      abort "Specify the currently installed Foreman RPM" unless package && File.file?(package)
+      format = "%{NAME} %{VERSION}-%{RELEASE} %{ARCH}"
+      installed = IO.popen(["rpm", "-q", "--qf", format, "foreman"], &:read)
+      candidate = IO.popen(["rpm", "-qp", "--qf", format, package], &:read)
+      abort "RPM does not match installed Foreman" unless installed == candidate && installed.start_with?("foreman ")
+      abort "RPM checksum verification failed" unless system("rpm", "-K", "--nosignature", package)
+      config = YAML.safe_load_file("/etc/foreman/config.yaml")
+      abort "Set update.enabled in config.yaml first" unless config.dig("update", "enabled")
+      dir = "/var/lib/foreman-updater"
+      FileUtils.mkdir_p(dir, mode: 0700)
+      File.open("#{dir}/update.lock", File::RDWR | File::CREAT, 0600) do |lock|
+        lock.flock(File::LOCK_EX)
+        FileUtils.install(package, "#{dir}/active.rpm.new", mode: 0600)
+        File.rename("#{dir}/active.rpm.new", "#{dir}/active.rpm")
+      end
+      exec("systemctl", "enable", "--now", "foreman-update.timer")
+    end
+    add_command("backup", "Back up the configured PostgreSQL database", 2) do
+      config = YAML.safe_load_file("/etc/foreman/config.yaml")
+      url = config.fetch("database").fetch("url")
+      dir = "/var/backups/foreman"
+      FileUtils.mkdir_p(dir, mode: 0700)
+      path = File.join(dir, "foreman-#{Time.now.utc.strftime('%Y%m%dT%H%M%SZ')}.dump")
+      created = false
+      begin
+        File.open(path, File::WRONLY | File::CREAT | File::EXCL, 0600) do |file|
+          created = true
+          ok = system({"PGDATABASE" => url}, "runuser", "--preserve-environment", "-u", "foreman", "--",
+                      "/opt/foreman/embedded/bin/pg_dump", "--format=custom", out: file)
+          abort "Database backup failed" unless ok
+        end
+      rescue SystemExit, StandardError
+        File.delete(path) if created && File.exist?(path)
+        raise
+      end
+      puts path
+    end
+    add_command("tail", "Follow Foreman journal", 2) do
+      exec("journalctl", "-f", "-u", "foreman.service", "-u", "foreman-postgresql.service")
+    end
+    %w[verify-runner sync-cla migrate].each do |action|
+      add_command(action, "Run Foreman #{action}", 2) do
+        exec("runuser", "-u", "foreman", "--", "/opt/foreman/bin/foreman", "-config", "/etc/foreman/config.yaml", action)
+      end
+    end
+  end
+end
+
+abort "Run foreman-ctl as root" unless Process.uid.zero?
+# The upstream generic cleanup commands target runit-managed services.
+allowed = %w[help --help reconfigure service-list start stop restart status tail backup enable-updates verify-runner sync-cla migrate]
+abort "Unknown command; use foreman-ctl help" unless ARGV.empty? || allowed.include?(ARGV.first)
+ForemanCtl.new.run(ARGV.empty? ? ["help"] : ARGV)

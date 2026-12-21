@@ -27,6 +27,8 @@ import (
 const apiVersion = "2026-03-10"
 
 type App struct {
+	baseURL        string
+	audience       string
 	appID          string
 	installationID string
 	repository     string
@@ -76,7 +78,7 @@ func New(cfg config.Config) (*App, error) {
 			return nil, fmt.Errorf("GitHub App key must be RSA")
 		}
 	}
-	return &App{appID: g.AppID, installationID: g.InstallationID, repository: url.PathEscape(owner) + "/" + url.PathEscape(repo), repositoryID: id, workflow: url.PathEscape(g.Workflow), ref: g.Ref, key: key,
+	return &App{baseURL: cfg.HTTP.BaseURL, audience: g.OIDCAudience, appID: g.AppID, installationID: g.InstallationID, repository: url.PathEscape(owner) + "/" + url.PathEscape(repo), repositoryID: id, workflow: url.PathEscape(g.Workflow), ref: g.Ref, key: key,
 		http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
@@ -184,12 +186,12 @@ func (a *App) Verify(ctx context.Context) error {
 }
 
 // Dispatch sends only an opaque execution ID and an allowlisted runner label.
-func (a *App) Dispatch(ctx context.Context, id, label string) (int64, error) {
+func (a *App) Dispatch(ctx context.Context, id, label, executor string) (int64, error) {
 	token, err := a.installationToken(ctx)
 	if err != nil {
 		return 0, err
 	}
-	input := map[string]any{"ref": a.ref, "inputs": map[string]string{"execution_id": id, "runner": label}}
+	input := map[string]any{"ref": a.ref, "inputs": map[string]string{"execution_id": id, "runner": label, "executor": executor, "foreman_url": a.baseURL, "oidc_audience": a.audience}}
 	var result struct {
 		ID int64 `json:"workflow_run_id"`
 	}

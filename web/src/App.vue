@@ -20,6 +20,7 @@ interface Execution {
   gitlab_project_id: number;
   job_name: string;
   runner_label: string;
+  executor: string;
   state: string;
   failure_reason: string;
   created_at: string;
@@ -27,6 +28,8 @@ interface Execution {
 interface Runner {
   system_id: string;
   gitlab_runner_id: number;
+  executor: string;
+  tag: string;
   verified_at: string;
 }
 const session = ref<Session | null>(null);
@@ -35,6 +38,7 @@ const loading = ref(true);
 const error = ref('');
 const dashboardError = ref('');
 const oauthConfigured = ref(false);
+const localPreview = ref(false);
 const overview = ref<Overview | null>(null);
 const executions = ref<Execution[]>([]);
 const runners = ref<Runner[]>([]);
@@ -79,10 +83,11 @@ async function refresh() {
 onMounted(async () => {
   applyTheme();
   try {
-    const data = await json<{ user: Session | null; admin: boolean; oauth_configured: boolean }>('/api/v1/session');
+    const data = await json<{ user: Session | null; admin: boolean; oauth_configured: boolean; local_preview: boolean }>('/api/v1/session');
     session.value = data.user;
     admin.value = data.admin;
     oauthConfigured.value = data.oauth_configured;
+    localPreview.value = data.local_preview;
     if (admin.value) await refresh();
   } catch {
     error.value = 'Unable to connect to Foreman.';
@@ -120,6 +125,7 @@ onMounted(async () => {
           <template #header><h2>Sign in to Foreman</h2></template>
           <p>Connect your GitLab account to access your workspace.</p>
           <GlButton v-if="oauthConfigured" category="primary" variant="confirm" href="/auth/gitlab">Sign in with GitLab</GlButton>
+          <form v-else-if="localPreview" method="post" action="/auth/local-preview"><GlButton variant="confirm" category="primary" type="submit">Open local preview</GlButton></form>
           <p v-else role="status">GitLab OAuth has not been configured.</p>
         </GlCard>
         <CLAView v-else-if="view === 'cla'" />
@@ -146,7 +152,7 @@ onMounted(async () => {
                     <tr v-for="item in executions" :key="item.id">
                       <td><strong>{{ item.job_name }}</strong><div class="subtle">#{{ item.gitlab_job_id }}</div></td>
                       <td>{{ item.gitlab_project_id }}</td>
-                      <td>{{ item.runner_label }}</td>
+                      <td>{{ item.runner_label }}<div class="subtle">{{ item.executor }}</div></td>
                       <td><GlBadge :variant="badgeVariant(item.state)">{{ item.state }}</GlBadge><div v-if="item.failure_reason" class="subtle">{{ item.failure_reason }}</div></td>
                       <td>{{ formatDate(item.created_at) }}</td>
                     </tr>
@@ -158,8 +164,8 @@ onMounted(async () => {
               <template #header><h2>Runner managers</h2></template>
               <div v-if="!runners.length" class="empty"><GlIcon name="rocket" :size="32" /><p>No verified runner managers.</p></div>
               <div v-else class="table-scroll">
-                <table><thead><tr><th>System ID</th><th>GitLab runner ID</th><th>Last verified</th></tr></thead>
-                  <tbody><tr v-for="runner in runners" :key="runner.system_id"><td>{{ runner.system_id }}</td><td>{{ runner.gitlab_runner_id }}</td><td>{{ formatDate(runner.verified_at) }}</td></tr></tbody>
+                <table><thead><tr><th>System ID</th><th>GitLab runner ID</th><th>Executor</th><th>Tag</th><th>Last verified</th></tr></thead>
+                  <tbody><tr v-for="runner in runners" :key="runner.system_id"><td>{{ runner.system_id }}</td><td>{{ runner.gitlab_runner_id }}</td><td>{{ runner.executor }}</td><td>{{ runner.tag }}</td><td>{{ formatDate(runner.verified_at) }}</td></tr></tbody>
                 </table>
               </div>
             </GlCard>

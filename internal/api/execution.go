@@ -30,21 +30,53 @@ type TraceCoordinator interface {
 	PatchTrace(*spec.Job, []byte, int) common.PatchTraceResult
 }
 
+type runnerRuntime struct {
+	transfers             TransferCoordinator
+	cipher                *execution.PayloadCipher
+	coordinator           TraceCoordinator
+	cacheDir, artifactDir string
+	maxTransfer, maxCache int64
+}
 type ExecutionAPI struct {
-	pool        *pgxpool.Pool
-	queries     *database.Queries
-	cipher      *execution.PayloadCipher
-	verifier    OIDCVerifier
-	coordinator TraceCoordinator
-	gitlabURL   string
+	pool      *pgxpool.Pool
+	queries   *database.Queries
+	verifier  OIDCVerifier
+	gitlabURL string
+	runners   map[string]runnerRuntime
 }
 
 func NewExecutionAPI(pool *pgxpool.Pool, cfg config.Config, verifier OIDCVerifier, coordinator TraceCoordinator) (*ExecutionAPI, error) {
-	cipher, err := execution.NewPayloadCipher(cfg.Runner.PayloadKey)
-	if err != nil {
+	a := &ExecutionAPI{pool: pool, queries: database.New(pool), verifier: verifier, gitlabURL: cfg.GitLab.BaseURL, runners: make(map[string]runnerRuntime)}
+	if err := a.AddRunner(cfg.Runner, coordinator); err != nil {
 		return nil, err
 	}
-	return &ExecutionAPI{pool: pool, queries: database.New(pool), cipher: cipher, verifier: verifier, coordinator: coordinator, gitlabURL: cfg.GitLab.BaseURL}, nil
+	return a, nil
+}
+
+func (a *ExecutionAPI) AddRunner(profile config.RunnerConfig, coordinator TraceCoordinator) error {
+	cipher, err := execution.NewPayloadCipher(profile.PayloadKey)
+	if err != nil {
+		return err
+	}
+	transfer, _ := coordinator.(TransferCoordinator)
+	maxTransfer := profile.MaxTransferBytes
+	if maxTransfer == 0 {
+		maxTransfer = 512 << 20
+	}
+	maxCache := profile.MaxCacheBytes
+	if maxCache == 0 {
+		maxCache = 4 << 30
+	}
+	a.runners[profile.SystemID] = runnerRuntime{cipher: cipher, coordinator: coordinator, transfers: transfer, cacheDir: profile.CacheDirectory, artifactDir: profile.ArtifactDirectory, maxTransfer: maxTransfer, maxCache: maxCache}
+	return nil
+}
+
+func (a *ExecutionAPI) runtime(w http.ResponseWriter, rec database.Execution) (runnerRuntime, bool) {
+	runtime, ok := a.runners[rec.RunnerSystemID]
+	if !ok {
+		http.Error(w, "Runner profile unavailable", http.StatusServiceUnavailable)
+	}
+	return runtime, ok
 }
 
 func (a *ExecutionAPI) Routes(r chi.Router) {
@@ -61,6 +93,7 @@ func (a *ExecutionAPI) Routes(r chi.Router) {
 		r.Patch("/trace", a.trace)
 		r.Post("/heartbeat", a.heartbeat)
 		r.Post("/finish", a.finish)
+		a.transferRoutes(r)
 	})
 }
 
@@ -99,6 +132,7 @@ func (a *ExecutionAPI) auth(w http.ResponseWriter, r *http.Request) {
 	}
 	defer lock.Rollback(context.WithoutCancel(ctx))
 	token := execution.NewID()
+	helperToken := execution.NewID()
 	q := a.queries.WithTx(lock)
 	n, err := q.RecordOIDCNonce(ctx, database.RecordOIDCNonceParams{JtiHash: digest([]byte(jti)), ExecutionID: id})
 	if err != nil {
@@ -110,7 +144,7 @@ func (a *ExecutionAPI) auth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, err = q.AuthorizeExecutionWorker(ctx, database.AuthorizeExecutionWorkerParams{
-		ID: id, TokenHash: digest([]byte(token)), RunID: rec.GithubRunID,
+		ID: id, TokenHash: digest([]byte(token)), HelperHash: digest([]byte(helperToken)), RunID: rec.GithubRunID,
 		ExpiresAt: rec.DeadlineAt, JtiHash: digest([]byte(jti)),
 	})
 	if err != nil {
@@ -126,7 +160,7 @@ func (a *ExecutionAPI) auth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"token": token})
+	json.NewEncoder(w).Encode(map[string]string{"token": token, "helper_token": helperToken})
 }
 
 func (a *ExecutionAPI) worker(w http.ResponseWriter, r *http.Request, allowFinishing bool) (database.Execution, bool) {
@@ -144,7 +178,11 @@ func (a *ExecutionAPI) worker(w http.ResponseWriter, r *http.Request, allowFinis
 }
 
 func (a *ExecutionAPI) job(w http.ResponseWriter, rec database.Execution) (*spec.Job, bool) {
-	job, err := a.cipher.Open(rec.ID, rec.Payload)
+	runtime, ok := a.runtime(w, rec)
+	if !ok {
+		return nil, false
+	}
+	job, err := runtime.cipher.Open(rec.ID, rec.Payload)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return nil, false
@@ -161,7 +199,7 @@ func (a *ExecutionAPI) config(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cfg, err := upstream.ValidateJob(job, rec.RunnerLabel, a.gitlabURL)
+	cfg, err := upstream.ValidateForExecutor(job, rec.RunnerLabel, a.gitlabURL, rec.Executor, rec.ID)
 	if err != nil {
 		http.Error(w, "Unsupported job", http.StatusUnprocessableEntity)
 		return
@@ -188,7 +226,12 @@ func (a *ExecutionAPI) script(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid script stage", http.StatusBadRequest)
 		return
 	}
-	script, err := upstream.Script(r.Context(), job, stage)
+	status := r.URL.Query().Get("status")
+	if status != "" && (stage != common.BuildStageAfterScript || (status != "success" && status != "failed")) {
+		http.Error(w, "Invalid job status", http.StatusBadRequest)
+		return
+	}
+	script, err := upstream.ScriptForExecutor(r.Context(), job, stage, status, rec.Executor, rec.ID)
 	if err != nil {
 		http.Error(w, "Script unavailable", http.StatusUnprocessableEntity)
 		return
@@ -242,7 +285,11 @@ func (a *ExecutionAPI) trace(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	pending, err := a.cipher.OpenTrace(rec.ID, rec.TracePending)
+	runtime, ok := a.runtime(w, rec)
+	if !ok {
+		return
+	}
+	pending, err := runtime.cipher.OpenTrace(rec.ID, rec.TracePending)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
@@ -250,7 +297,7 @@ func (a *ExecutionAPI) trace(w http.ResponseWriter, r *http.Request) {
 	masked, remainder := execution.MaskChunk(pending, chunk, execution.MaskedValues(job), final)
 	end := rec.TraceOffset + int64(len(masked))
 	if len(masked) > 0 {
-		result := a.coordinator.PatchTrace(job, masked, int(rec.TraceOffset))
+		result := runtime.coordinator.PatchTrace(job, masked, int(rec.TraceOffset))
 		// A retry after a database failure can encounter the same already
 		// acknowledged range. Accept only the exact expected end offset.
 		if result.CancelRequested {
@@ -265,7 +312,7 @@ func (a *ExecutionAPI) trace(w http.ResponseWriter, r *http.Request) {
 	rawEnd := offset + int64(len(chunk))
 	n, err := a.queries.UpdateExecutionTrace(ctx, database.UpdateExecutionTraceParams{
 		ID: rec.ID, PreviousRawOffset: rec.TraceRawOffset, RawOffset: rawEnd, OutputOffset: end,
-		Pending: a.cipher.SealTrace(rec.ID, remainder), LastOffset: pgtype.Int8{Int64: offset, Valid: true},
+		Pending: runtime.cipher.SealTrace(rec.ID, remainder), LastOffset: pgtype.Int8{Int64: offset, Valid: true},
 		LastHash: hash, LastOutput: masked, Finalized: final, Crc: int64(crc32.Update(uint32(rec.TraceCrc), crc32.IEEETable, masked)),
 	})
 	if err != nil || n != 1 {

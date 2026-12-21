@@ -4,7 +4,7 @@ http:
 database:
   url: ""
 gitlab:
-  base_url: "https://gitlab.projecttick.org"
+  base_url: "https://gitlab.com"
   oauth_client_id: ""
   oauth_client_secret: ""
   api_token: ""
@@ -13,7 +13,7 @@ gitlab:
   runner_token: ""
   webhook_secret: ""
   system_webhook_secret: ""
-  legal_repository_url: "https://gitlab.projecttick.org/pt/legal"
+  legal_repository_url: ""
 cla:
   # Configure actual legal-repository paths before running sync-cla.
   # Example ICLA source from the Foreman 2 repository:
@@ -23,14 +23,61 @@ cla:
   #     ref: "master"
   #     path: "Licenses/v3-Suite/PT-CLA-3.0.txt"
   agreements: []
+  # Each policy selects a project ID or a group namespace path.
+  policies: []
 runner:
-  enabled: false
-  system_id: ""
-  allowed_project_ids: []
-  allowed_labels: ["ubuntu-slim", "ubuntu-latest", "ubuntu-26.04", "ubuntu-26.04-arm", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-22.04", "ubuntu-22.04-arm"]
-  default_label: "ubuntu-latest"
-  max_concurrent: 3
+  # Shared defaults for all runner profiles. Generate a stable 32-byte
+  # base64 key (openssl rand -base64 32) before enabling a profile.
   payload_key: ""
+  cache_directory: "/var/lib/foreman/cache"
+  artifact_directory: "/var/lib/foreman/artifacts"
+  max_transfer_bytes: 536870912
+  max_cache_bytes: 4294967296
+# Create each profile as its own GitLab project or group runner, with
+# untagged jobs disabled. Empty project allowlists use registration scope.
+runners:
+  - enabled: false
+    executor: docker
+    tag: foreman
+    token: ""
+    system_id: "s_foremandocker"
+    allowed_project_ids: []
+    allowed_labels: ["ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm"]
+    default_label: "ubuntu-latest"
+    max_concurrent: 3
+  - enabled: false
+    executor: shell
+    tag: foreman-shell
+    token: ""
+    system_id: "s_foremanshell"
+    allowed_project_ids: []
+    allowed_labels: ["ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm"]
+    default_label: "ubuntu-latest"
+    max_concurrent: 2
+  - enabled: false
+    executor: windows
+    tag: foreman-win32
+    token: ""
+    system_id: "s_foremanwindows"
+    allowed_project_ids: []
+    allowed_labels: ["windows-latest"]
+    default_label: "windows-latest"
+    max_concurrent: 1
+  - enabled: false
+    executor: macos
+    tag: foreman-osx
+    token: ""
+    system_id: "s_foremanmacos"
+    allowed_project_ids: []
+    allowed_labels: ["macos-latest"]
+    default_label: "macos-latest"
+    max_concurrent: 1
+
+update:
+  enabled: false
+  project_id: 0
+  ref: "main"
+  job: "package"
 github:
   app_id: ""
   installation_id: ""
@@ -40,4 +87,4 @@ github:
   actions_repository_id: ""
   workflow: "execute.yml"
   ref: "main"
-  oidc_audience: "https://builds.projecttick.org"
+  oidc_audience: "" # Defaults to http.base_url.

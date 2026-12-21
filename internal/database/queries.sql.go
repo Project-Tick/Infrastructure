@@ -21,27 +21,43 @@ func (q *Queries) ActivateCLAAgreement(ctx context.Context, id int64) error {
 	return err
 }
 
+const addVerifiedEmail = `-- name: AddVerifiedEmail :exec
+INSERT INTO verified_gitlab_emails (gitlab_id, email_hash) VALUES ($1, $2)
+`
+
+type AddVerifiedEmailParams struct {
+	GitlabID  int64  `json:"gitlab_id"`
+	EmailHash []byte `json:"email_hash"`
+}
+
+func (q *Queries) AddVerifiedEmail(ctx context.Context, arg AddVerifiedEmailParams) error {
+	_, err := q.db.Exec(ctx, addVerifiedEmail, arg.GitlabID, arg.EmailHash)
+	return err
+}
+
 const authorizeExecutionWorker = `-- name: AuthorizeExecutionWorker :execrows
 UPDATE executions SET state = 'running', worker_token_hash = $1,
-    worker_token_expires_at = $2, oidc_jti_hash = $3,
+    worker_token_expires_at = $2, helper_token_hash = $3, oidc_jti_hash = $4,
     updated_at = now()
-WHERE id = $4 AND github_run_id = $5
+WHERE id = $5 AND github_run_id = $6
   AND state IN ('dispatched', 'running') AND deadline_at > now()
-  AND oidc_jti_hash IS DISTINCT FROM $3
+  AND oidc_jti_hash IS DISTINCT FROM $4
 `
 
 type AuthorizeExecutionWorkerParams struct {
-	TokenHash []byte             `json:"token_hash"`
-	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
-	JtiHash   []byte             `json:"jti_hash"`
-	ID        string             `json:"id"`
-	RunID     pgtype.Int8        `json:"run_id"`
+	TokenHash  []byte             `json:"token_hash"`
+	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
+	HelperHash []byte             `json:"helper_hash"`
+	JtiHash    []byte             `json:"jti_hash"`
+	ID         string             `json:"id"`
+	RunID      pgtype.Int8        `json:"run_id"`
 }
 
 func (q *Queries) AuthorizeExecutionWorker(ctx context.Context, arg AuthorizeExecutionWorkerParams) (int64, error) {
 	result, err := q.db.Exec(ctx, authorizeExecutionWorker,
 		arg.TokenHash,
 		arg.ExpiresAt,
+		arg.HelperHash,
 		arg.JtiHash,
 		arg.ID,
 		arg.RunID,
@@ -125,10 +141,10 @@ func (q *Queries) CreateCLASignature(ctx context.Context, arg CreateCLASignature
 const createExecution = `-- name: CreateExecution :one
 INSERT INTO executions (
     id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id,
-    job_name, runner_label, payload, failure_reason, deadline_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+    job_name, runner_label, payload, failure_reason, deadline_at, executor
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 ON CONFLICT (gitlab_job_id) DO NOTHING
-RETURNING id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code
+RETURNING id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code, helper_token_hash, executor
 `
 
 type CreateExecutionParams struct {
@@ -142,6 +158,7 @@ type CreateExecutionParams struct {
 	Payload          []byte             `json:"payload"`
 	FailureReason    string             `json:"failure_reason"`
 	DeadlineAt       pgtype.Timestamptz `json:"deadline_at"`
+	Executor         string             `json:"executor"`
 }
 
 func (q *Queries) CreateExecution(ctx context.Context, arg CreateExecutionParams) (Execution, error) {
@@ -156,6 +173,7 @@ func (q *Queries) CreateExecution(ctx context.Context, arg CreateExecutionParams
 		arg.Payload,
 		arg.FailureReason,
 		arg.DeadlineAt,
+		arg.Executor,
 	)
 	var i Execution
 	err := row.Scan(
@@ -185,6 +203,8 @@ func (q *Queries) CreateExecution(ctx context.Context, arg CreateExecutionParams
 		&i.TraceFinalized,
 		&i.TraceCrc,
 		&i.ExitCode,
+		&i.HelperTokenHash,
+		&i.Executor,
 	)
 	return i, err
 }
@@ -237,10 +257,19 @@ func (q *Queries) DeleteSession(ctx context.Context, tokenHash []byte) error {
 	return err
 }
 
+const deleteVerifiedEmails = `-- name: DeleteVerifiedEmails :exec
+DELETE FROM verified_gitlab_emails WHERE gitlab_id = $1
+`
+
+func (q *Queries) DeleteVerifiedEmails(ctx context.Context, gitlabID int64) error {
+	_, err := q.db.Exec(ctx, deleteVerifiedEmails, gitlabID)
+	return err
+}
+
 const finishExecution = `-- name: FinishExecution :execrows
 UPDATE executions
 SET state = $1, failure_reason = $2,
-    payload = NULL, worker_token_hash = NULL, worker_token_expires_at = NULL,
+    payload = NULL, worker_token_hash = NULL, helper_token_hash = NULL, worker_token_expires_at = NULL,
     trace_pending = NULL, trace_last_output = NULL, updated_at = now()
 WHERE id = $3 AND state = $4
 `
@@ -263,6 +292,22 @@ func (q *Queries) FinishExecution(ctx context.Context, arg FinishExecutionParams
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const getArtifactReceipt = `-- name: GetArtifactReceipt :one
+SELECT sha256 FROM execution_artifacts WHERE execution_id = $1 AND artifact_index = $2
+`
+
+type GetArtifactReceiptParams struct {
+	ExecutionID   string `json:"execution_id"`
+	ArtifactIndex int32  `json:"artifact_index"`
+}
+
+func (q *Queries) GetArtifactReceipt(ctx context.Context, arg GetArtifactReceiptParams) (string, error) {
+	row := q.db.QueryRow(ctx, getArtifactReceipt, arg.ExecutionID, arg.ArtifactIndex)
+	var sha256 string
+	err := row.Scan(&sha256)
+	return sha256, err
 }
 
 const getCLAAgreementForSignature = `-- name: GetCLAAgreementForSignature :one
@@ -311,7 +356,7 @@ func (q *Queries) GetCLASignature(ctx context.Context, arg GetCLASignatureParams
 }
 
 const getExecution = `-- name: GetExecution :one
-SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code FROM executions WHERE id = $1
+SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code, helper_token_hash, executor FROM executions WHERE id = $1
 `
 
 func (q *Queries) GetExecution(ctx context.Context, id string) (Execution, error) {
@@ -344,6 +389,54 @@ func (q *Queries) GetExecution(ctx context.Context, id string) (Execution, error
 		&i.TraceFinalized,
 		&i.TraceCrc,
 		&i.ExitCode,
+		&i.HelperTokenHash,
+		&i.Executor,
+	)
+	return i, err
+}
+
+const getHelperExecution = `-- name: GetHelperExecution :one
+SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code, helper_token_hash, executor FROM executions
+WHERE id = $1 AND state = 'running' AND helper_token_hash = $2 AND worker_token_expires_at > now()
+`
+
+type GetHelperExecutionParams struct {
+	ID              string `json:"id"`
+	HelperTokenHash []byte `json:"helper_token_hash"`
+}
+
+func (q *Queries) GetHelperExecution(ctx context.Context, arg GetHelperExecutionParams) (Execution, error) {
+	row := q.db.QueryRow(ctx, getHelperExecution, arg.ID, arg.HelperTokenHash)
+	var i Execution
+	err := row.Scan(
+		&i.ID,
+		&i.GitlabJobID,
+		&i.GitlabProjectID,
+		&i.GitlabPipelineID,
+		&i.RunnerSystemID,
+		&i.JobName,
+		&i.RunnerLabel,
+		&i.State,
+		&i.Payload,
+		&i.FailureReason,
+		&i.GithubRunID,
+		&i.TraceOffset,
+		&i.DeadlineAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.WorkerTokenHash,
+		&i.WorkerTokenExpiresAt,
+		&i.OidcJtiHash,
+		&i.TraceRawOffset,
+		&i.TracePending,
+		&i.TraceLastOffset,
+		&i.TraceLastHash,
+		&i.TraceLastOutput,
+		&i.TraceFinalized,
+		&i.TraceCrc,
+		&i.ExitCode,
+		&i.HelperTokenHash,
+		&i.Executor,
 	)
 	return i, err
 }
@@ -368,7 +461,7 @@ func (q *Queries) GetSessionUser(ctx context.Context, tokenHash []byte) (GetSess
 }
 
 const getWorkerExecution = `-- name: GetWorkerExecution :one
-SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code FROM executions
+SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code, helper_token_hash, executor FROM executions
 WHERE id = $1 AND state IN ('running', 'finishing')
   AND worker_token_hash = $2 AND worker_token_expires_at > now()
 `
@@ -408,12 +501,42 @@ func (q *Queries) GetWorkerExecution(ctx context.Context, arg GetWorkerExecution
 		&i.TraceFinalized,
 		&i.TraceCrc,
 		&i.ExitCode,
+		&i.HelperTokenHash,
+		&i.Executor,
 	)
 	return i, err
 }
 
+const hasActiveCCLA = `-- name: HasActiveCCLA :one
+SELECT EXISTS(
+    SELECT 1 FROM cla_signatures s JOIN cla_agreements a ON a.id=s.agreement_id
+    WHERE s.organization=$1 AND s.authority_confirmed AND a.kind='ccla' AND a.active
+)
+`
+
+func (q *Queries) HasActiveCCLA(ctx context.Context, organization string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasActiveCCLA, organization)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const hasActiveICLA = `-- name: HasActiveICLA :one
+SELECT EXISTS(
+    SELECT 1 FROM cla_signatures s JOIN cla_agreements a ON a.id=s.agreement_id
+    WHERE s.gitlab_user_id=$1 AND a.kind='icla' AND a.active
+)
+`
+
+func (q *Queries) HasActiveICLA(ctx context.Context, gitlabUserID int64) (bool, error) {
+	row := q.db.QueryRow(ctx, hasActiveICLA, gitlabUserID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listActiveExecutions = `-- name: ListActiveExecutions :many
-SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code FROM executions
+SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code, helper_token_hash, executor FROM executions
 WHERE runner_system_id = $1 AND state NOT IN ('succeeded', 'failed', 'canceled')
 ORDER BY created_at
 `
@@ -454,6 +577,8 @@ func (q *Queries) ListActiveExecutions(ctx context.Context, runnerSystemID strin
 			&i.TraceFinalized,
 			&i.TraceCrc,
 			&i.ExitCode,
+			&i.HelperTokenHash,
+			&i.Executor,
 		); err != nil {
 			return nil, err
 		}
@@ -582,7 +707,7 @@ func (q *Queries) ListCLAAgreements(ctx context.Context) ([]ClaAgreement, error)
 
 const listExecutionSummaries = `-- name: ListExecutionSummaries :many
 SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, job_name,
-       runner_label, state, github_run_id, failure_reason, created_at, updated_at
+       runner_label, state, github_run_id, failure_reason, created_at, updated_at, executor
 FROM executions
 ORDER BY created_at DESC LIMIT 100
 `
@@ -599,6 +724,7 @@ type ListExecutionSummariesRow struct {
 	FailureReason    string             `json:"failure_reason"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	Executor         string             `json:"executor"`
 }
 
 func (q *Queries) ListExecutionSummaries(ctx context.Context) ([]ListExecutionSummariesRow, error) {
@@ -622,6 +748,7 @@ func (q *Queries) ListExecutionSummaries(ctx context.Context) ([]ListExecutionSu
 			&i.FailureReason,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Executor,
 		); err != nil {
 			return nil, err
 		}
@@ -633,8 +760,32 @@ func (q *Queries) ListExecutionSummaries(ctx context.Context) ([]ListExecutionSu
 	return items, nil
 }
 
+const listObservedProjectIDs = `-- name: ListObservedProjectIDs :many
+SELECT DISTINCT gitlab_project_id FROM executions
+`
+
+func (q *Queries) ListObservedProjectIDs(ctx context.Context) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listObservedProjectIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var gitlab_project_id int64
+		if err := rows.Scan(&gitlab_project_id); err != nil {
+			return nil, err
+		}
+		items = append(items, gitlab_project_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunnerManagers = `-- name: ListRunnerManagers :many
-SELECT system_id, gitlab_runner_id, verified_at FROM runner_managers ORDER BY verified_at DESC
+SELECT system_id, gitlab_runner_id, verified_at, executor, tag FROM runner_managers ORDER BY verified_at DESC
 `
 
 func (q *Queries) ListRunnerManagers(ctx context.Context) ([]RunnerManager, error) {
@@ -646,7 +797,13 @@ func (q *Queries) ListRunnerManagers(ctx context.Context) ([]RunnerManager, erro
 	var items []RunnerManager
 	for rows.Next() {
 		var i RunnerManager
-		if err := rows.Scan(&i.SystemID, &i.GitlabRunnerID, &i.VerifiedAt); err != nil {
+		if err := rows.Scan(
+			&i.SystemID,
+			&i.GitlabRunnerID,
+			&i.VerifiedAt,
+			&i.Executor,
+			&i.Tag,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -728,6 +885,22 @@ func (q *Queries) OverviewCounts(ctx context.Context) (OverviewCountsRow, error)
 	return i, err
 }
 
+const recordArtifactReceipt = `-- name: RecordArtifactReceipt :exec
+INSERT INTO execution_artifacts(execution_id, artifact_index, sha256)
+VALUES ($1,$2,$3) ON CONFLICT DO NOTHING
+`
+
+type RecordArtifactReceiptParams struct {
+	ExecutionID   string `json:"execution_id"`
+	ArtifactIndex int32  `json:"artifact_index"`
+	Sha256        string `json:"sha256"`
+}
+
+func (q *Queries) RecordArtifactReceipt(ctx context.Context, arg RecordArtifactReceiptParams) error {
+	_, err := q.db.Exec(ctx, recordArtifactReceipt, arg.ExecutionID, arg.ArtifactIndex, arg.Sha256)
+	return err
+}
+
 const recordOIDCNonce = `-- name: RecordOIDCNonce :execrows
 INSERT INTO execution_oidc_nonces (jti_hash, execution_id)
 VALUES ($1, $2) ON CONFLICT DO NOTHING
@@ -762,6 +935,23 @@ func (q *Queries) RequestExecutionFinish(ctx context.Context, arg RequestExecuti
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const resolveVerifiedEmail = `-- name: ResolveVerifiedEmail :one
+SELECT count(*) AS matches, COALESCE(min(gitlab_id), 0)::bigint AS gitlab_id
+FROM verified_gitlab_emails WHERE email_hash = $1
+`
+
+type ResolveVerifiedEmailRow struct {
+	Matches  int64 `json:"matches"`
+	GitlabID int64 `json:"gitlab_id"`
+}
+
+func (q *Queries) ResolveVerifiedEmail(ctx context.Context, emailHash []byte) (ResolveVerifiedEmailRow, error) {
+	row := q.db.QueryRow(ctx, resolveVerifiedEmail, emailHash)
+	var i ResolveVerifiedEmailRow
+	err := row.Scan(&i.Matches, &i.GitlabID)
+	return i, err
 }
 
 const setExecutionFailure = `-- name: SetExecutionFailure :execrows
@@ -890,19 +1080,26 @@ func (q *Queries) UpsertCLAAgreement(ctx context.Context, arg UpsertCLAAgreement
 }
 
 const upsertRunnerManager = `-- name: UpsertRunnerManager :exec
-INSERT INTO runner_managers (system_id, gitlab_runner_id)
-VALUES ($1, $2)
+INSERT INTO runner_managers (system_id, gitlab_runner_id, executor, tag)
+VALUES ($1, $2, $3, $4)
 ON CONFLICT (system_id) DO UPDATE SET
-    gitlab_runner_id = EXCLUDED.gitlab_runner_id, verified_at = now()
+    gitlab_runner_id = EXCLUDED.gitlab_runner_id, verified_at = now(), executor = EXCLUDED.executor, tag = EXCLUDED.tag
 `
 
 type UpsertRunnerManagerParams struct {
 	SystemID       string `json:"system_id"`
 	GitlabRunnerID int64  `json:"gitlab_runner_id"`
+	Executor       string `json:"executor"`
+	Tag            string `json:"tag"`
 }
 
 func (q *Queries) UpsertRunnerManager(ctx context.Context, arg UpsertRunnerManagerParams) error {
-	_, err := q.db.Exec(ctx, upsertRunnerManager, arg.SystemID, arg.GitlabRunnerID)
+	_, err := q.db.Exec(ctx, upsertRunnerManager,
+		arg.SystemID,
+		arg.GitlabRunnerID,
+		arg.Executor,
+		arg.Tag,
+	)
 	return err
 }
 
