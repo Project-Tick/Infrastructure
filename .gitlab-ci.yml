@@ -38,6 +38,7 @@ build:
     - go test ./...
     - go vet ./...
     - mkdir -p bin
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/foreman-linux-amd64 ./cmd/foreman
     - command -v python3 >/dev/null || (apt-get update -qq && apt-get install -y --no-install-recommends python3)
     - python3 packaging/omnibus/collect-licenses.py bin/license-bundle/third-party
