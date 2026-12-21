@@ -27,10 +27,6 @@ VALUES ($1, $2, $3, $4)
 ON CONFLICT (system_id) DO UPDATE SET
     gitlab_runner_id = EXCLUDED.gitlab_runner_id, verified_at = now(), executor = EXCLUDED.executor, tag = EXCLUDED.tag;
 
--- name: CountActiveExecutions :one
-SELECT count(*) FROM executions
-WHERE runner_system_id = $1 AND state NOT IN ('succeeded', 'failed', 'canceled');
-
 -- name: CreateExecution :one
 INSERT INTO executions (
     id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id,
@@ -46,6 +42,14 @@ SELECT * FROM executions WHERE id = $1;
 SELECT * FROM executions
 WHERE runner_system_id = $1 AND state NOT IN ('succeeded', 'failed', 'canceled')
 ORDER BY created_at;
+
+-- name: ListActiveExecutionIDs :many
+SELECT id FROM executions
+WHERE runner_system_id = $1 AND state NOT IN ('succeeded', 'failed', 'canceled');
+
+-- name: CountActiveExecutions :one
+SELECT count(*) FROM executions
+WHERE runner_system_id = $1 AND state NOT IN ('succeeded', 'failed', 'canceled');
 
 -- name: TransitionExecution :execrows
 UPDATE executions SET state = sqlc.arg(next_state), updated_at = now()

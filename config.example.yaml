@@ -45,6 +45,8 @@ runners:
     allowed_labels: ["ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm"]
     default_label: "ubuntu-latest"
     max_concurrent: 3
+    # Opt in only for trusted jobs requiring Docker-in-Docker.
+    allowed_privileged_services: []
   - enabled: false
     executor: shell
     tag: foreman-shell
@@ -77,7 +79,9 @@ update:
   enabled: false
   project_id: 0
   ref: "main"
-  job: "package"
+  job: "build"
+  mode: "binary"
+  baseline_sha: "" # Optional commit already deployed by hand.
 github:
   app_id: ""
   installation_id: ""

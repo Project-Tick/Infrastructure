@@ -20,13 +20,21 @@ build:
     GOMODCACHE: "$CI_PROJECT_DIR/.cache/go-mod"
     GOCACHE: "$CI_PROJECT_DIR/.cache/go-build"
     npm_config_cache: "$CI_PROJECT_DIR/.cache/npm"
+    CACHE_COMPRESSION_FORMAT: zipzstd
+    CACHE_COMPRESSION_LEVEL: fast
   cache:
-    key:
-      files: [go.sum, web/package-lock.json]
-    paths:
-      - .cache/go-mod/
-      - .cache/go-build/
-      - .cache/npm/
+    - key:
+        prefix: go-mod
+        files: [go.sum]
+      paths: [.cache/go-mod/]
+    - key:
+        prefix: go-build
+        files: [go.sum]
+      paths: [.cache/go-build/]
+    - key:
+        prefix: npm
+        files: [web/package-lock.json]
+      paths: [.cache/npm/]
   script:
     - mkdir -p .toolchain
     - curl --fail --location --silent --show-error https://go.dev/dl/go1.27.5.linux-amd64.tar.gz -o .toolchain/go.tar.gz
@@ -39,7 +47,7 @@ build:
     - go vet ./...
     - mkdir -p bin
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
-    - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/foreman-linux-amd64 ./cmd/foreman
+    - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/foreman-linux-amd64 ./cmd/foreman
     - command -v python3 >/dev/null || (apt-get update -qq && apt-get install -y --no-install-recommends python3)
     - python3 packaging/omnibus/collect-licenses.py bin/license-bundle/third-party
   artifacts:

@@ -105,12 +105,17 @@ func (m *Manager) Stop(ctx context.Context) error { return m.queue.Stop(ctx) }
 func (m *Manager) Run(ctx context.Context) {
 	delay := time.Second
 	for ctx.Err() == nil {
-		if err := m.PollOnce(ctx); err != nil {
+		accepted, err := m.pollOnce(ctx)
+		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			slog.Warn("GitLab job polling failed")
-			delay = min(delay*2, 30*time.Second)
+			slog.Warn("GitLab job polling failed", "runner", m.cfg.Runner.SystemID, "error", err)
+			delay = min(max(delay*2, time.Second), 30*time.Second)
+		} else if accepted {
+			// Fill available concurrency slots without waiting an entire
+			// poll interval after every accepted job.
+			delay = 0
 		} else {
 			delay = 3 * time.Second
 		}
@@ -125,50 +130,62 @@ func (m *Manager) Run(ctx context.Context) {
 }
 
 func (m *Manager) PollOnce(ctx context.Context) error {
+	_, err := m.pollOnce(ctx)
+	return err
+}
+
+func (m *Manager) pollOnce(ctx context.Context) (bool, error) {
+	// Recover durable executions before the coordinator's long poll.
+	// Committing these queue inserts separately avoids holding River job
+	// locks while an otherwise unrelated request waits for a GitLab job.
+	ids, err := m.queries.ListActiveExecutionIDs(ctx, m.cfg.Runner.SystemID)
+	if err != nil {
+		return false, err
+	}
+	for _, id := range ids {
+		if _, err := m.queue.Insert(ctx, ExecutionArgs{ID: id}, &river.InsertOpts{Queue: m.queueName, UniqueOpts: river.UniqueOpts{ByArgs: true}}); err != nil {
+			return false, err
+		}
+	}
+
 	tx, err := m.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 	// Serialize requests across processes using the same database. An
 	// execution consumes a concurrency slot as soon as it is persisted.
 	var locked bool
 	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1,31003002))", m.cfg.Runner.SystemID).Scan(&locked); err != nil {
-		return err
+		return false, err
 	}
 	if !locked {
-		return nil
+		return false, nil
 	}
 	q := m.queries.WithTx(tx)
-	records, err := q.ListActiveExecutions(ctx, m.cfg.Runner.SystemID)
+	active, err := q.CountActiveExecutions(ctx, m.cfg.Runner.SystemID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	for _, record := range records {
-		if _, err := m.queue.InsertTx(ctx, tx, ExecutionArgs{ID: record.ID}, &river.InsertOpts{Queue: m.queueName, UniqueOpts: river.UniqueOpts{ByArgs: true}}); err != nil {
-			return err
-		}
-	}
-	active := int64(len(records))
 	if active >= int64(m.cfg.Runner.MaxConcurrent) {
-		return tx.Commit(ctx)
+		return false, tx.Commit(ctx)
 	}
 	job, err := m.coordinator.Request(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if job == nil {
-		return tx.Commit(ctx)
+		return false, tx.Commit(ctx)
 	}
 	if job.ID <= 0 || job.Token == "" {
-		return fmt.Errorf("invalid GitLab job response")
+		return false, fmt.Errorf("invalid GitLab job response")
 	}
 
 	id := execution.NewID()
 	label, reason := m.selectRunner(job, id)
 	payload, err := m.cipher.Seal(id, job)
 	if err != nil {
-		return err
+		return false, err
 	}
 	timeout := time.Duration(job.RunnerInfo.Timeout) * time.Second
 	if timeout <= 0 {
@@ -185,15 +202,15 @@ func (m *Manager) PollOnce(ctx context.Context) error {
 		Executor: m.cfg.Runner.Kind(), DeadlineAt: pgtype.Timestamptz{Time: time.Now().Add(timeout), Valid: true},
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return tx.Commit(saveCtx)
+		return false, tx.Commit(saveCtx)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := m.queue.InsertTx(saveCtx, tx, ExecutionArgs{ID: record.ID}, &river.InsertOpts{Queue: m.queueName, UniqueOpts: river.UniqueOpts{ByArgs: true}}); err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit(saveCtx)
+	return true, tx.Commit(saveCtx)
 }
 
 func (m *Manager) selectRunner(job *spec.Job, id string) (string, string) {

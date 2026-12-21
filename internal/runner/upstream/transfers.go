@@ -16,16 +16,17 @@ import (
 )
 
 type ArtifactPlan struct {
-	Index     int      `json:"index"`
-	Paths     []string `json:"paths"`
-	Exclude   []string `json:"exclude"`
-	Untracked bool     `json:"untracked"`
-	Name      string   `json:"name"`
-	ExpireIn  string   `json:"expire_in"`
-	Format    string   `json:"format"`
-	Type      string   `json:"type"`
-	OnSuccess bool     `json:"on_success"`
-	OnFailure bool     `json:"on_failure"`
+	Index            int      `json:"index"`
+	Paths            []string `json:"paths"`
+	Exclude          []string `json:"exclude"`
+	Untracked        bool     `json:"untracked"`
+	Name             string   `json:"name"`
+	ExpireIn         string   `json:"expire_in"`
+	Format           string   `json:"format"`
+	CompressionLevel string   `json:"compression_level"`
+	Type             string   `json:"type"`
+	OnSuccess        bool     `json:"on_success"`
+	OnFailure        bool     `json:"on_failure"`
 }
 
 type DependencyPlan struct {
@@ -33,15 +34,17 @@ type DependencyPlan struct {
 }
 
 type CachePlan struct {
-	Index      int      `json:"index"`
-	Paths      []string `json:"paths"`
-	Untracked  bool     `json:"untracked"`
-	Pull       bool     `json:"pull"`
-	Push       bool     `json:"push"`
-	OnSuccess  bool     `json:"on_success"`
-	OnFailure  bool     `json:"on_failure"`
-	Alternates int      `json:"alternates"`
-	keys       []string
+	Index             int      `json:"index"`
+	Paths             []string `json:"paths"`
+	Untracked         bool     `json:"untracked"`
+	Pull              bool     `json:"pull"`
+	Push              bool     `json:"push"`
+	OnSuccess         bool     `json:"on_success"`
+	OnFailure         bool     `json:"on_failure"`
+	Alternates        int      `json:"alternates"`
+	CompressionFormat string   `json:"compression_format"`
+	CompressionLevel  string   `json:"compression_level"`
+	keys              []string
 }
 
 type ServicePlan struct {
@@ -51,6 +54,7 @@ type ServicePlan struct {
 	Entrypoint   []string `json:"entrypoint"`
 	Command      []string `json:"command"`
 	Env          []string `json:"env"`
+	Privileged   bool     `json:"privileged"`
 }
 
 func jobBuild(job *spec.Job) *common.Build { return jobBuildFor(job, "/workspace", "docker") }
@@ -93,6 +97,24 @@ func expandPaths(vars spec.Variables, paths []string, workspace string) ([]strin
 	return result, nil
 }
 
+func compressionLevel(value string) string {
+	switch strings.ToLower(value) {
+	case "fastest", "fast", "slow", "slowest":
+		return strings.ToLower(value)
+	default:
+		return "default"
+	}
+}
+
+func cacheCompressionFormat(value string) string {
+	switch strings.ToLower(value) {
+	case "tarzstd", "zipzstd":
+		return strings.ToLower(value)
+	default:
+		return "zip"
+	}
+}
+
 func ArtifactPlans(job *spec.Job) ([]ArtifactPlan, error) {
 	return ArtifactPlansFor(job, "/workspace", "docker")
 }
@@ -125,7 +147,7 @@ func ArtifactPlansFor(job *spec.Job, workspace, executor string) ([]ArtifactPlan
 		if name == "" {
 			name = "artifacts"
 		}
-		result = append(result, ArtifactPlan{Index: i, Paths: paths, Exclude: exclude, Untracked: a.Untracked, Name: name, ExpireIn: vars.ExpandValue(a.ExpireIn), Format: format, Type: kind, OnSuccess: a.When.OnSuccess(), OnFailure: a.When.OnFailure()})
+		result = append(result, ArtifactPlan{Index: i, Paths: paths, Exclude: exclude, Untracked: a.Untracked, Name: name, ExpireIn: vars.ExpandValue(a.ExpireIn), Format: format, CompressionLevel: compressionLevel(vars.Value("ARTIFACT_COMPRESSION_LEVEL")), Type: kind, OnSuccess: a.When.OnSuccess(), OnFailure: a.When.OnFailure()})
 	}
 	return result, nil
 }
@@ -172,7 +194,7 @@ func CachePlansFor(job *spec.Job, workspace, executor string) ([]CachePlan, erro
 			sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%t:%s", job.JobInfo.ProjectID, protected, key)))
 			keys[n] = hex.EncodeToString(sum[:])
 		}
-		result = append(result, CachePlan{Index: i, Paths: paths, Untracked: c.Untracked, Pull: pull, Push: push, OnSuccess: c.When.OnSuccess(), OnFailure: c.When.OnFailure(), Alternates: len(keys) - 1, keys: keys})
+		result = append(result, CachePlan{Index: i, Paths: paths, Untracked: c.Untracked, Pull: pull, Push: push, OnSuccess: c.When.OnSuccess(), OnFailure: c.When.OnFailure(), Alternates: len(keys) - 1, CompressionFormat: cacheCompressionFormat(vars.Value("CACHE_COMPRESSION_FORMAT")), CompressionLevel: compressionLevel(vars.Value("CACHE_COMPRESSION_LEVEL")), keys: keys})
 	}
 	return result, nil
 }

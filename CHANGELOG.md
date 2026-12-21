@@ -16,3 +16,6 @@
 - Added the Foreman build, RPM and Pages pipeline and protected-branch RPM updater.
 - Added independent Docker, Linux shell, Windows and macOS runner profiles, scoped GitLab runner registration, OAuth-verified CLA authors, and an Omnibus packaging project with Cinc and systemd management.
 - Fixed Git safe-directory handling for host-owned checkouts in the Docker executor, including Go VCS stamping and Git-based archive operations.
+- Accelerated job slot filling, independent recovery, image preparation, service startup and cache restoration, and added upstream archive compression controls.
+- Added normal and recursive submodule checkout, scoped Git authentication, checkout and LFS controls, and opt-in privileged Docker services.
+- Added native systemd binary updates from successful protected-branch pipelines with readiness verification and rollback.

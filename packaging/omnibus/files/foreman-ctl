@@ -33,6 +33,7 @@ class ForemanCtl < Omnibus::Ctl
       abort "RPM checksum verification failed" unless system("rpm", "-K", "--nosignature", package)
       config = YAML.safe_load_file("/etc/foreman/config.yaml")
       abort "Set update.enabled in config.yaml first" unless config.dig("update", "enabled")
+      abort "Configure update.mode: rpm before enabling package updates" unless [nil, "rpm"].include?(config.dig("update", "mode"))
       dir = "/var/lib/foreman-updater"
       FileUtils.mkdir_p(dir, mode: 0700)
       File.open("#{dir}/update.lock", File::RDWR | File::CREAT, 0600) do |lock|

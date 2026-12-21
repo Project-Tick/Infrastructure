@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+state=/var/lib/foreman-updater
+installed=/opt/foreman/bin/foreman
+install -d -m 0700 "$state"
+exec 9>"$state/update.lock"
+flock -n 9 || exit 0
+work="$(mktemp -d "$state/.incoming-XXXXXXXX")"
+fetch="$(mktemp -d /tmp/foreman-fetch.XXXXXXXX)"
+trap 'find "$work" "$fetch" -depth -delete' EXIT
+if [[ -f "$state/last-job" ]]; then
+    install -o foreman -g foreman -m 0600 "$state/last-job" "$fetch/last-job"
+fi
+chown foreman:foreman "$fetch"
+
+# The application binary and downloaded artifact run under the service
+# identity. Root only manages the executable's installation and systemd.
+runuser -u foreman -- /bin/sh -c '
+  cd /var/lib/foreman
+  exec /opt/foreman/bin/foreman -config /etc/foreman/config.yaml -update-output "$1" -update-last-job "$1/last-job" fetch-update
+' _ "$fetch" 9>&-
+runuser -u foreman -- test -f "$fetch/foreman" || exit 0
+# Read the source as the unprivileged identity, including when a staging
+# path is unexpectedly replaced with a symlink.
+runuser -u foreman -- cat "$fetch/foreman" | head -c 134217729 >"$work/foreman"
+[[ -s "$work/foreman" && "$(stat -c %s "$work/foreman")" -le 134217728 ]]
+job_id="$(runuser -u foreman -- head -c 32 "$fetch/job-id")"
+[[ "$job_id" =~ ^[0-9]+$ ]]
+printf '%s\n' "$job_id" > "$work/job-id"
+if [[ "$(sha256sum "$work/foreman" | cut -d' ' -f1)" == "$(sha256sum "$installed" | cut -d' ' -f1)" ]]; then
+    install -m 0600 "$work/job-id" "$state/last-job"
+    exit 0
+fi
+
+install -m 0700 "$installed" "$state/active.foreman.new"
+mv -f "$state/active.foreman.new" "$state/active.foreman"
+install -m 0755 "$work/foreman" "$installed.new"
+if command -v restorecon >/dev/null; then restorecon "$installed.new"; fi
+mv -f "$installed.new" "$installed"
+
+if systemctl restart foreman.service &&
+   curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-connrefused --retry-all-errors --max-time 5 http://127.0.0.1:8080/-/readiness >/dev/null; then
+    install -m 0600 "$work/job-id" "$state/last-job"
+    printf 'Foreman binary updated from CI job %s\n' "$job_id"
+    exit 0
+fi
+
+# Do not repeatedly activate the same failed artifact after rollback.
+install -m 0755 "$state/active.foreman" "$installed.new"
+if command -v restorecon >/dev/null; then restorecon "$installed.new"; fi
+mv -f "$installed.new" "$installed"
+systemctl restart foreman.service
+if curl --fail --silent --show-error --retry 15 --retry-delay 2 --retry-connrefused --retry-all-errors --max-time 5 http://127.0.0.1:8080/-/readiness >/dev/null; then
+    install -m 0600 "$work/job-id" "$state/failed-job"
+    install -m 0600 "$work/job-id" "$state/last-job"
+fi
+echo "Foreman binary update failed; previous binary restored" >&2
+exit 1

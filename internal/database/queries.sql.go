@@ -535,6 +535,31 @@ func (q *Queries) HasActiveICLA(ctx context.Context, gitlabUserID int64) (bool, 
 	return exists, err
 }
 
+const listActiveExecutionIDs = `-- name: ListActiveExecutionIDs :many
+SELECT id FROM executions
+WHERE runner_system_id = $1 AND state NOT IN ('succeeded', 'failed', 'canceled')
+`
+
+func (q *Queries) ListActiveExecutionIDs(ctx context.Context, runnerSystemID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listActiveExecutionIDs, runnerSystemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listActiveExecutions = `-- name: ListActiveExecutions :many
 SELECT id, gitlab_job_id, gitlab_project_id, gitlab_pipeline_id, runner_system_id, job_name, runner_label, state, payload, failure_reason, github_run_id, trace_offset, deadline_at, created_at, updated_at, worker_token_hash, worker_token_expires_at, oidc_jti_hash, trace_raw_offset, trace_pending, trace_last_offset, trace_last_hash, trace_last_output, trace_finalized, trace_crc, exit_code, helper_token_hash, executor FROM executions
 WHERE runner_system_id = $1 AND state NOT IN ('succeeded', 'failed', 'canceled')

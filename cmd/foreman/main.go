@@ -38,8 +38,8 @@ func main() {
 
 func run() error {
 	path := flag.String("config", "/etc/foreman/config.yaml", "YAML configuration file")
-	updateLastJob := flag.String("update-last-job", "", "path to the installed package job marker")
-	updateOutput := flag.String("update-output", "", "directory for the downloaded RPM")
+	updateLastJob := flag.String("update-last-job", "", "path to the last processed update job marker")
+	updateOutput := flag.String("update-output", "", "directory for the downloaded update artifact")
 	localPreview := flag.Bool("local-preview", false, "enable a loopback-only development login")
 	flag.Parse()
 	if flag.NArg() != 1 || (flag.Arg(0) != "serve" && flag.Arg(0) != "migrate" && flag.Arg(0) != "verify-runner" && flag.Arg(0) != "sync-cla" && flag.Arg(0) != "fetch-update") {

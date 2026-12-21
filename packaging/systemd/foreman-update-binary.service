@@ -1,0 +1,11 @@
+[Unit]
+Description=Install Foreman from the successful GitLab CI binary artifact
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/foreman-update-binary
+StateDirectory=foreman-updater
+StateDirectoryMode=0700
+TimeoutStartSec=20min

@@ -115,3 +115,39 @@ func TestExecutorPlatforms(t *testing.T) {
 		})
 	}
 }
+
+func TestSubmodulesCompressionAndPrivilegedServices(t *testing.T) {
+	job := &spec.Job{
+		ID: 42, Token: "job-token",
+		GitInfo: spec.GitInfo{RepoURL: "https://gitlab.example.org/group/project.git", Sha: strings.Repeat("a", 40), Depth: 20},
+		Variables: spec.Variables{
+			{Key: "GIT_SUBMODULE_STRATEGY", Value: "recursive"},
+			{Key: "GIT_SUBMODULE_DEPTH", Value: "1"},
+			{Key: "GIT_SUBMODULE_FORCE_HTTPS", Value: "true"},
+			{Key: "GIT_SUBMODULE_PATHS", Value: "libs"},
+			{Key: "CACHE_COMPRESSION_FORMAT", Value: "zipzstd"},
+			{Key: "CACHE_COMPRESSION_LEVEL", Value: "fast"},
+			{Key: "ARTIFACT_COMPRESSION_LEVEL", Value: "fastest"},
+		},
+		Cache:     spec.Caches{{Key: "test", Paths: spec.ArtifactPaths{"cache"}}},
+		Artifacts: spec.Artifacts{{Paths: spec.ArtifactPaths{"public"}}},
+		Services:  spec.Services{{Name: "docker:27-dind"}, {Name: "postgres:16"}},
+	}
+	cfg, err := ValidateForExecutor(job, "ubuntu-latest", "https://gitlab.example.org", "docker", "execution")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SubmoduleStrategy != "recursive" || cfg.SubmoduleDepth != 1 || !cfg.SubmoduleForceHTTPS || len(cfg.SubmodulePaths) != 1 || cfg.SubmodulePaths[0] != "libs" || cfg.GitLabOrigin != "https://gitlab.example.org" || !cfg.Checkout {
+		t.Fatalf("invalid source configuration: %#v", cfg)
+	}
+	if cfg.Caches[0].CompressionFormat != "zipzstd" || cfg.Caches[0].CompressionLevel != "fast" || cfg.Artifacts[0].CompressionLevel != "fastest" {
+		t.Fatal("compression options missing")
+	}
+	if cfg.Services[0].Privileged || cfg.Services[1].Privileged {
+		t.Fatal("privileged service enabled by default")
+	}
+	cfg.AllowPrivilegedServices([]string{"docker:*-dind"})
+	if !cfg.Services[0].Privileged || cfg.Services[1].Privileged {
+		t.Fatal("privileged service allowlist not honored")
+	}
+}

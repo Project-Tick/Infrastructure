@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
@@ -18,24 +20,32 @@ var imageName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,511}$`)
 var commitSHA = regexp.MustCompile(`^([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$`)
 
 type JobConfig struct {
-	Workspace    string             `json:"workspace"`
-	Executor     string             `json:"executor"`
-	Entrypoint   []string           `json:"entrypoint"`
-	PullPolicies []string           `json:"pull_policies"`
-	Image        string             `json:"image"`
-	Repository   string             `json:"repository"`
-	SHA          string             `json:"sha"`
-	JobToken     string             `json:"job_token"`
-	GitStrategy  string             `json:"git_strategy"`
-	Depth        int                `json:"depth"`
-	Refspecs     []string           `json:"refspecs"`
-	Timeout      int                `json:"timeout"`
-	JobID        int64              `json:"job_id"`
-	Artifacts    []ArtifactPlan     `json:"artifacts"`
-	Dependencies []DependencyPlan   `json:"dependencies"`
-	Caches       []CachePlan        `json:"caches"`
-	Services     []ServicePlan      `json:"services"`
-	Credentials  []spec.Credentials `json:"credentials"`
+	Workspace           string             `json:"workspace"`
+	Executor            string             `json:"executor"`
+	Entrypoint          []string           `json:"entrypoint"`
+	PullPolicies        []string           `json:"pull_policies"`
+	Image               string             `json:"image"`
+	Repository          string             `json:"repository"`
+	SHA                 string             `json:"sha"`
+	JobToken            string             `json:"job_token"`
+	GitStrategy         string             `json:"git_strategy"`
+	Checkout            bool               `json:"checkout"`
+	GitLabOrigin        string             `json:"gitlab_origin"`
+	GitLabHost          string             `json:"gitlab_host"`
+	SubmoduleStrategy   string             `json:"submodule_strategy"`
+	SubmoduleDepth      int                `json:"submodule_depth"`
+	SubmodulePaths      []string           `json:"submodule_paths"`
+	SubmoduleForceHTTPS bool               `json:"submodule_force_https"`
+	LFSSkipSmudge       bool               `json:"lfs_skip_smudge"`
+	Depth               int                `json:"depth"`
+	Refspecs            []string           `json:"refspecs"`
+	Timeout             int                `json:"timeout"`
+	JobID               int64              `json:"job_id"`
+	Artifacts           []ArtifactPlan     `json:"artifacts"`
+	Dependencies        []DependencyPlan   `json:"dependencies"`
+	Caches              []CachePlan        `json:"caches"`
+	Services            []ServicePlan      `json:"services"`
+	Credentials         []spec.Credentials `json:"credentials"`
 }
 
 // Workspace is the absolute build directory used by the remote executor.
@@ -92,11 +102,37 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 		}
 	}
 	vars := job.Variables.Expand()
-	if vars.Value("GIT_CHECKOUT") == "false" || vars.Value("GIT_FETCH_EXTRA_FLAGS") != "" || vars.Value("GIT_CLONE_EXTRA_FLAGS") != "" {
+	if vars.Value("GIT_FETCH_EXTRA_FLAGS") != "" || vars.Value("GIT_CLONE_EXTRA_FLAGS") != "" {
 		return JobConfig{}, fmt.Errorf("unsupported_git_options")
 	}
-	if strategy := vars.Value("GIT_SUBMODULE_STRATEGY"); strategy != "" && strategy != "none" {
-		return JobConfig{}, fmt.Errorf("unsupported_submodules")
+	submoduleStrategy := vars.Value("GIT_SUBMODULE_STRATEGY")
+	switch submoduleStrategy {
+	case "", "none":
+		submoduleStrategy = "none"
+	case "normal", "recursive":
+	default:
+		return JobConfig{}, fmt.Errorf("invalid_submodule_strategy")
+	}
+	// The hosted controller performs source preparation. Restrict extra
+	// Git arguments to functionality that cannot execute arbitrary host commands.
+	if vars.Value("GIT_SUBMODULE_UPDATE_FLAGS") != "" && vars.Value("GIT_SUBMODULE_UPDATE_FLAGS") != "none" {
+		return JobConfig{}, fmt.Errorf("unsupported_submodule_update_flags")
+	}
+	submoduleDepth := job.GitInfo.Depth
+	if value := vars.Value("GIT_SUBMODULE_DEPTH"); value != "" {
+		var err error
+		submoduleDepth, err = strconv.Atoi(value)
+		if err != nil || submoduleDepth < 0 {
+			return JobConfig{}, fmt.Errorf("invalid_submodule_depth")
+		}
+	}
+	submodulePaths, err := jobBuildFor(job, workspace, executor).GetSubmodulePaths()
+	if err != nil {
+		return JobConfig{}, fmt.Errorf("invalid_submodule_paths")
+	}
+	checkout := !strings.EqualFold(vars.Value("GIT_CHECKOUT"), "false")
+	if !checkout {
+		submoduleStrategy = "none"
 	}
 	strategy := vars.Value("GIT_STRATEGY")
 	if strategy == "" {
@@ -120,6 +156,10 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 		return JobConfig{}, fmt.Errorf("invalid_job_repository")
 	}
 	repo.User = nil
+	if strategy == "none" || strategy == "empty" {
+		submoduleStrategy = "none"
+		checkout = false
+	}
 	for _, ref := range job.GitInfo.Refspecs {
 		if strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\r\n\x00") {
 			return JobConfig{}, fmt.Errorf("invalid_refspec")
@@ -157,7 +197,24 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 			dependencies = append(dependencies, DependencyPlan{ID: dep.ID})
 		}
 	}
-	return JobConfig{Workspace: workspace, Executor: executor, Image: image, Repository: repo.String(), SHA: job.GitInfo.Sha, JobToken: job.Token, GitStrategy: strategy, Depth: job.GitInfo.Depth, Refspecs: job.GitInfo.Refspecs, Timeout: timeout, JobID: job.ID, Artifacts: artifacts, Caches: caches, Services: services, Dependencies: dependencies, Credentials: job.Credentials, Entrypoint: job.Image.Entrypoint, PullPolicies: pullPolicies}, nil
+	return JobConfig{Workspace: workspace, Executor: executor, Image: image, Repository: repo.String(), SHA: job.GitInfo.Sha, JobToken: job.Token, GitStrategy: strategy, Checkout: checkout, GitLabOrigin: strings.TrimRight(base.String(), "/"), GitLabHost: base.Hostname(), SubmoduleStrategy: submoduleStrategy, SubmoduleDepth: submoduleDepth, SubmodulePaths: submodulePaths, SubmoduleForceHTTPS: vars.Bool("GIT_SUBMODULE_FORCE_HTTPS"), LFSSkipSmudge: vars.Bool("GIT_LFS_SKIP_SMUDGE"), Depth: job.GitInfo.Depth, Refspecs: job.GitInfo.Refspecs, Timeout: timeout, JobID: job.ID, Artifacts: artifacts, Caches: caches, Services: services, Dependencies: dependencies, Credentials: job.Credentials, Entrypoint: job.Image.Entrypoint, PullPolicies: pullPolicies}, nil
+}
+
+// AllowPrivilegedServices applies the administrator's explicit image allowlist
+// to the requested services. The build container remains unprivileged.
+func (job *JobConfig) AllowPrivilegedServices(patterns []string) {
+	if job.Executor != "docker" {
+		return
+	}
+	for i := range job.Services {
+		for _, pattern := range patterns {
+			matched, _ := path.Match(pattern, job.Services[i].Image)
+			if matched {
+				job.Services[i].Privileged = true
+				break
+			}
+		}
+	}
 }
 
 func Script(ctx context.Context, job *spec.Job, stage common.BuildStage) (string, error) {

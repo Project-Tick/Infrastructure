@@ -3,6 +3,7 @@ package updater
 import (
 	"archive/zip"
 	"context"
+	"debug/elf"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 )
 
 const maxPackageArchive int64 = 768 << 20
+const maxBinarySize int64 = 128 << 20
 
 func Fetch(ctx context.Context, cfg config.Config, destination string, lastJobPath string) (bool, error) {
 	if !cfg.Update.Enabled {
@@ -30,6 +32,9 @@ func Fetch(ctx context.Context, cfg config.Config, destination string, lastJobPa
 	client := &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) > 5 {
 			return errors.New("too many redirects")
+		}
+		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return errors.New("insecure artifact redirect")
 		}
 		if req.URL.Host != via[0].URL.Host {
 			if req.URL.Scheme != "https" {
@@ -78,6 +83,9 @@ func Fetch(ctx context.Context, cfg config.Config, destination string, lastJobPa
 	if !branch.Protected || branch.Commit.ID == "" {
 		return false, fmt.Errorf("updates require a protected GitLab branch")
 	}
+	if branch.Commit.ID == cfg.Update.BaselineSHA {
+		return false, nil
+	}
 	params := url.Values{"ref": {cfg.Update.Ref}, "sha": {branch.Commit.ID}, "source": {"push"}, "status": {"success"}, "per_page": {"1"}}
 	var pipelines []struct {
 		ID int64 `json:"id"`
@@ -112,7 +120,33 @@ func Fetch(ctx context.Context, cfg config.Config, destination string, lastJobPa
 		}
 	}
 
-	resp, err := get(base + "/jobs/" + strconv.FormatInt(jobID, 10) + "/artifacts")
+	artifactPath := base + "/jobs/" + strconv.FormatInt(jobID, 10) + "/artifacts"
+	if cfg.Update.Mode == "binary" {
+		resp, err := get(artifactPath + "/bin/foreman-linux-amd64")
+		if err != nil {
+			return false, err
+		}
+		defer resp.Body.Close()
+		if err := saveBinary(destination, resp.Body); err != nil {
+			return false, err
+		}
+		// A newer push may have arrived while the binary was downloading.
+		// Only activate the artifact while its protected branch is current.
+		selectedSHA := branch.Commit.ID
+		if err := decode(base+"/repository/branches/"+url.PathEscape(cfg.Update.Ref), &branch); err != nil {
+			os.Remove(filepath.Join(destination, "foreman"))
+			return false, err
+		}
+		if !branch.Protected || branch.Commit.ID != selectedSHA {
+			os.Remove(filepath.Join(destination, "foreman"))
+			return false, nil
+		}
+		if err := os.WriteFile(filepath.Join(destination, "job-id"), []byte(strconv.FormatInt(jobID, 10)+"\n"), 0600); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	resp, err := get(artifactPath)
 	if err != nil {
 		return false, err
 	}
@@ -163,4 +197,32 @@ func Fetch(ctx context.Context, cfg config.Config, destination string, lastJobPa
 		return false, err
 	}
 	return true, nil
+}
+
+// Download the exact binary artifact from the verified successful push job.
+// Reject malformed or unexpected architecture files before handing them to
+// the privileged installer.
+func saveBinary(destination string, source io.Reader) error {
+	path := filepath.Join(destination, "foreman")
+	output, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(output, io.LimitReader(source, maxBinarySize+1))
+	closeErr := output.Close()
+	if err != nil || closeErr != nil || n > maxBinarySize {
+		os.Remove(path)
+		return fmt.Errorf("could not save Foreman binary")
+	}
+	binary, err := elf.Open(path)
+	if err != nil {
+		os.Remove(path)
+		return fmt.Errorf("invalid Foreman executable")
+	}
+	defer binary.Close()
+	if binary.Machine != elf.EM_X86_64 || binary.Class != elf.ELFCLASS64 || (binary.Type != elf.ET_EXEC && binary.Type != elf.ET_DYN) {
+		os.Remove(path)
+		return fmt.Errorf("unsupported Foreman executable")
+	}
+	return nil
 }

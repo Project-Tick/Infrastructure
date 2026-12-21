@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Foreman's protected GitLab branch for a successful binary build
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

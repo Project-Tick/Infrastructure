@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -30,20 +31,21 @@ type CLAPolicy struct {
 }
 
 type RunnerConfig struct {
-	Token             string   `yaml:"token"`
-	Executor          string   `yaml:"executor"`
-	Tag               string   `yaml:"tag"`
-	Enabled           bool     `yaml:"enabled"`
-	SystemID          string   `yaml:"system_id"`
-	AllowedProjectIDs []int64  `yaml:"allowed_project_ids"`
-	AllowedLabels     []string `yaml:"allowed_labels"`
-	DefaultLabel      string   `yaml:"default_label"`
-	MaxConcurrent     int      `yaml:"max_concurrent"`
-	PayloadKey        string   `yaml:"payload_key"`
-	CacheDirectory    string   `yaml:"cache_directory"`
-	ArtifactDirectory string   `yaml:"artifact_directory"`
-	MaxTransferBytes  int64    `yaml:"max_transfer_bytes"`
-	MaxCacheBytes     int64    `yaml:"max_cache_bytes"`
+	Token                     string   `yaml:"token"`
+	Executor                  string   `yaml:"executor"`
+	Tag                       string   `yaml:"tag"`
+	Enabled                   bool     `yaml:"enabled"`
+	SystemID                  string   `yaml:"system_id"`
+	AllowedProjectIDs         []int64  `yaml:"allowed_project_ids"`
+	AllowedLabels             []string `yaml:"allowed_labels"`
+	DefaultLabel              string   `yaml:"default_label"`
+	MaxConcurrent             int      `yaml:"max_concurrent"`
+	PayloadKey                string   `yaml:"payload_key"`
+	CacheDirectory            string   `yaml:"cache_directory"`
+	ArtifactDirectory         string   `yaml:"artifact_directory"`
+	MaxTransferBytes          int64    `yaml:"max_transfer_bytes"`
+	MaxCacheBytes             int64    `yaml:"max_cache_bytes"`
+	AllowedPrivilegedServices []string `yaml:"allowed_privileged_services"`
 }
 
 func (r RunnerConfig) Kind() string {
@@ -109,10 +111,12 @@ type Config struct {
 	Runner  RunnerConfig   `yaml:"runner"`
 	Runners []RunnerConfig `yaml:"runners"`
 	Update  struct {
-		Enabled   bool   `yaml:"enabled"`
-		ProjectID int64  `yaml:"project_id"`
-		Ref       string `yaml:"ref"`
-		Job       string `yaml:"job"`
+		Enabled     bool   `yaml:"enabled"`
+		ProjectID   int64  `yaml:"project_id"`
+		Ref         string `yaml:"ref"`
+		Job         string `yaml:"job"`
+		Mode        string `yaml:"mode"`
+		BaselineSHA string `yaml:"baseline_sha"`
 	} `yaml:"update"`
 	GitHub struct {
 		AppID               string `yaml:"app_id"`
@@ -165,6 +169,12 @@ func Load(path string) (Config, error) {
 	}
 	if (cfg.GitLab.OAuthClientID == "") != (cfg.GitLab.OAuthClientSecret == "") {
 		return Config{}, fmt.Errorf("both GitLab OAuth credentials must be configured")
+	}
+	if cfg.Update.Mode == "" {
+		cfg.Update.Mode = "rpm"
+	}
+	if cfg.Update.Mode != "rpm" && cfg.Update.Mode != "binary" {
+		return Config{}, fmt.Errorf("update.mode must be rpm or binary")
 	}
 	cfg.Runner = runnerDefaults(cfg.Runner)
 	if len(cfg.Runners) > 0 {
@@ -274,6 +284,17 @@ func (cfg Config) ValidateRunner() error {
 		}
 		if !cfg.Runner.SupportsLabel(label) && !(label == "ubuntu-slim" && (cfg.Runner.Kind() == "docker" || cfg.Runner.Kind() == "shell")) {
 			return fmt.Errorf("runner label does not match executor platform")
+		}
+	}
+	if len(cfg.Runner.AllowedPrivilegedServices) != 0 && cfg.Runner.Kind() != "docker" {
+		return fmt.Errorf("privileged services require a Docker runner")
+	}
+	for _, pattern := range cfg.Runner.AllowedPrivilegedServices {
+		if pattern == "" {
+			return fmt.Errorf("invalid privileged service image pattern")
+		}
+		if _, err := path.Match(pattern, "docker:dind"); err != nil {
+			return fmt.Errorf("invalid privileged service image pattern")
 		}
 	}
 	if cfg.Runner.MaxTransferBytes < 1 || cfg.Runner.MaxCacheBytes < cfg.Runner.MaxTransferBytes {

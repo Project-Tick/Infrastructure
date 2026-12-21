@@ -6,7 +6,7 @@ exec 9>"$state/update.lock"
 flock -n 9 || exit 0
 work="$(mktemp -d "$state/.incoming-XXXXXXXX")"
 trap 'find "$work" -depth -delete' EXIT
-/usr/bin/foreman -config /etc/foreman/config.yaml -update-output "$work" -update-last-job "$state/last-job" fetch-update
+/opt/foreman/bin/foreman -config /etc/foreman/config.yaml -update-output "$work" -update-last-job "$state/last-job" fetch-update
 candidate="$work/foreman.rpm"
 [[ -f "$candidate" ]] || exit 0
 rpm -K --nosignature "$candidate"

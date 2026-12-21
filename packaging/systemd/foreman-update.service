@@ -1,5 +1,5 @@
 [Unit]
-Description=Install the successful Foreman CI RPM
+Description=Install the successful Foreman CI artifact
 After=network-online.target
 Wants=network-online.target
 

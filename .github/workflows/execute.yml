@@ -75,6 +75,7 @@ jobs:
           auth=(-H "Authorization: Bearer $token")
           request=(curl --fail --silent --show-error --max-time 90 --retry 5 --retry-all-errors)
           transfer=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-all-errors)
+          cache_fetch=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-connrefused)
           "${request[@]}" "${auth[@]}" "$base/config" -o "$scratch/config.json"
           "${request[@]}" "${auth[@]}" "$base/script?stage=script" -o "$scratch/main.sh"
           "${request[@]}" "${auth[@]}" "$base/script?stage=after_script&status=success" -o "$scratch/after-success.sh"
@@ -91,6 +92,7 @@ jobs:
           helper_run() {
             docker run --rm --label "foreman.execution=$EXECUTION_ID" \
               --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges \
+              --env FF_USE_FASTZIP=true \
               --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/workspace \
               --mount "type=bind,source=$scratch/workspace,target=/workspace" \
               --mount "type=bind,source=$scratch/cache,target=/cache" \
@@ -130,16 +132,44 @@ jobs:
               echo "Getting source from Git repository..."
               git -C "$scratch/workspace" init --quiet
               git -C "$scratch/workspace" remote add origin "$repo"
-              basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 -w0)"
+              basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 | tr -d '\n')"
+              origin="$(jq -r '.gitlab_origin // empty' "$scratch/config.json")"
+              if [[ -z "$origin" ]]; then
+                [[ "$repo" =~ ^(https?://[^/]+) ]]
+                origin="${BASH_REMATCH[1]}"
+              fi
+              git_options=(-c "http.$origin/.extraHeader=Authorization: Basic $basic"
+                -c http.followRedirects=false -c credential.helper=
+                -c protocol.file.allow=never -c protocol.ext.allow=never
+                -c protocol.ssh.allow=never -c protocol.git.allow=never)
+              if [[ "$(jq -r '.submodule_force_https // false' "$scratch/config.json")" == true ]]; then
+                gitlab_host="$(jq -er .gitlab_host "$scratch/config.json")"
+                git_options+=(-c "url.$origin/.insteadOf=git@$gitlab_host:"
+                  -c "url.$origin/.insteadOf=ssh://git@$gitlab_host/"
+                  -c "url.$origin/.insteadOf=git://$gitlab_host/")
+              fi
               fetch_args=(--no-tags)
               if (( depth > 0 )); then fetch_args+=(--depth "$depth"); fi
-              mapfile -t refspecs < <(jq -r '.refspecs[]?' "$scratch/config.json")
-              if (( ${#refspecs[@]} == 0 )); then refspecs=("$sha"); fi
-              git -C "$scratch/workspace" -c "http.extraHeader=Authorization: Basic $basic" \
-                -c http.followRedirects=false -c protocol.file.allow=never \
-                fetch --quiet "${fetch_args[@]}" origin "${refspecs[@]}"
-              git -C "$scratch/workspace" checkout --quiet --detach "$sha"
-              unset basic
+              refs=()
+              while IFS= read -r ref; do refs+=("$ref"); done < <(jq -r '.refspecs[]?' "$scratch/config.json")
+              if (( ${#refs[@]} == 0 )); then refs=("$sha"); fi
+              GIT_TERMINAL_PROMPT=0 git -C "$scratch/workspace" "${git_options[@]}" fetch --quiet "${fetch_args[@]}" origin "${refs[@]}"
+              if [[ "$(jq -r 'if has("checkout") then .checkout else true end' "$scratch/config.json")" == true ]]; then
+                lfs_skip=0
+                [[ "$(jq -r '.lfs_skip_smudge // false' "$scratch/config.json")" != true ]] || lfs_skip=1
+                GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$scratch/workspace" "${git_options[@]}" checkout --quiet --detach "$sha"
+                submodule_strategy="$(jq -r '.submodule_strategy // "none"' "$scratch/config.json")"
+                if [[ "$submodule_strategy" == normal || "$submodule_strategy" == recursive ]]; then
+                  submodule_args=(submodule update --init --jobs 4)
+                  [[ "$submodule_strategy" != recursive ]] || submodule_args+=(--recursive)
+                  submodule_depth="$(jq -r '.submodule_depth // 0' "$scratch/config.json")"
+                  if (( submodule_depth > 0 )); then submodule_args+=(--depth "$submodule_depth"); fi
+                  submodule_args+=(--)
+                  while IFS= read -r -d '' submodule_path; do submodule_args+=("$submodule_path"); done < <(jq -j '.submodule_paths[]? | ., "\u0000"' "$scratch/config.json")
+                  GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$scratch/workspace" "${git_options[@]}" "${submodule_args[@]}"
+                fi
+              fi
+              unset basic git_options
             fi
             unset job_token
 
@@ -154,6 +184,11 @@ jobs:
               fi
             done < <(jq -c '.credentials[]?' "$scratch/config.json")
 
+            mapfile -t main_policies < <(jq -r '.pull_policies[]' "$scratch/config.json")
+            pull_image "$image" "${main_policies[@]}" &
+            main_pull_pid=$!
+            trap 'if [[ -n "${main_pull_pid:-}" ]]; then kill "$main_pull_pid" 2>/dev/null || true; fi' EXIT
+
             # Download cache archives to a private scratch directory, then
             # extract through the official helper. The job never sees the
             # cache or artifact transfer credential.
@@ -162,7 +197,7 @@ jobs:
               idx="$(jq -er .index <<< "$cache")"
               alternatives="$(jq -er .alternates <<< "$cache")"
               for (( alt=0; alt<=alternatives; alt++ )); do
-                if "${transfer[@]}" -H "Authorization: Bearer $helper_token" "$base/cache/$idx/$alt" -o "$scratch/cache/$idx.zip" 2>/dev/null; then
+                if "${cache_fetch[@]}" -H "Authorization: Bearer $helper_token" "$base/cache/$idx/$alt" -o "$scratch/cache/$idx.zip" 2>/dev/null; then
                   helper_run cache-extractor --file "/cache/$idx.zip" || echo "WARNING: cache extraction failed"
                   break
                 fi
@@ -176,12 +211,21 @@ jobs:
 
             docker network create "$container" >/dev/null
             service_index=0
+            health_pids=()
+            mkdir -m 0777 "$scratch/dind-certs"
+            privileged_services=false
             while IFS= read -r service; do
               service_name="$container-s-$service_index"
               service_image="$(jq -er .image <<< "$service")"
               mapfile -t policies < <(jq -r '.pull_policies[]' <<< "$service")
               pull_image "$service_image" "${policies[@]}"
-              options=(--detach --pull never --name "$service_name" --network "$container" --mount "type=bind,source=$scratch/workspace,target=/workspace" --label "foreman.execution=$EXECUTION_ID" --security-opt no-new-privileges)
+              options=(--detach --pull never --name "$service_name" --network "$container" --mount "type=bind,source=$scratch/workspace,target=/workspace" --label "foreman.execution=$EXECUTION_ID")
+              if [[ "$(jq -r '.privileged // false' <<< "$service")" == true ]]; then
+                options+=(--privileged --mount "type=bind,source=$scratch/dind-certs,target=/certs/client")
+                privileged_services=true
+              else
+                options+=(--security-opt no-new-privileges)
+              fi
               while IFS= read -r alias; do options+=(--network-alias "$alias"); done < <(jq -r '.aliases[]?' <<< "$service")
               while IFS= read -r -d '' variable; do options+=(--env "$variable"); done < <(jq -j '.env[]? | ., "\u0000"' <<< "$service")
               mapfile -d '' -t entrypoint < <(jq -j '.entrypoint[]? | ., "\u0000"' <<< "$service")
@@ -195,10 +239,14 @@ jobs:
               mapfile -t ports < <(docker inspect "$service_name" | jq -r '.[0].Config.ExposedPorts // {} | keys[] | select(endswith("/tcp")) | split("/")[0]' | head -20)
               for port in "${ports[@]}"; do health+=(-e "WAIT_FOR_SERVICE_${port}_TCP_PORT=$port"); done
               if (( ${#ports[@]} )); then
-                timeout 30 docker run --rm --label "foreman.execution=$EXECUTION_ID" --network "$container" "${health[@]}" --entrypoint /usr/bin/gitlab-runner-helper "$helper" health-check || echo "WARNING: service did not respond within 30 seconds"
+                (timeout 30 docker run --rm --label "foreman.execution=$EXECUTION_ID" --network "$container" "${health[@]}" --entrypoint /usr/bin/gitlab-runner-helper "$helper" health-check || echo "WARNING: service $service_name did not respond within 30 seconds") &
+                health_pids+=("$!")
               fi
               service_index=$((service_index+1))
             done < <(jq -c '.services[]?' "$scratch/config.json")
+            for health_pid in "${health_pids[@]}"; do wait "$health_pid"; done
+            wait "$main_pull_pid"
+            main_pull_pid=""
 
             chmod 0644 "$scratch/main.sh" "$scratch/after-success.sh" "$scratch/after-failure.sh"
             chmod 0777 "$scratch/workspace"
@@ -212,13 +260,14 @@ jobs:
           exit "$result"
           SCRIPT
             chmod 0644 "$scratch/entry.sh"
-            mapfile -t policies < <(jq -r '.pull_policies[]' "$scratch/config.json")
-            pull_image "$image" "${policies[@]}"
             mapfile -d '' -t image_entrypoint < <(jq -j '.entrypoint[]? | ., "\u0000"' "$scratch/config.json")
             entry_options=()
+            if [[ "$privileged_services" == true ]]; then
+              entry_options+=(--mount "type=bind,source=$scratch/dind-certs,target=/certs/client,readonly")
+            fi
             entry_command=(/bin/sh /foreman/entry.sh)
             if (( ${#image_entrypoint[@]} )); then
-              entry_options=(--entrypoint "${image_entrypoint[0]}")
+              entry_options+=(--entrypoint "${image_entrypoint[0]}")
               entry_command=("${image_entrypoint[@]:1}" "${entry_command[@]}")
             fi
             result=0
@@ -241,7 +290,7 @@ jobs:
             while IFS= read -r cache; do
               [[ "$(jq -r .push <<< "$cache")" == true && "$(jq -r --arg when "$outcome" '.[$when]' <<< "$cache")" == true ]] || continue
               idx="$(jq -er .index <<< "$cache")"
-              args=(cache-archiver --file "/cache/$idx.zip" --compression-format zip)
+              args=(cache-archiver --file "/cache/$idx.zip" --compression-format "$(jq -r '.compression_format // "zip"' <<< "$cache")" --compression-level "$(jq -r '.compression_level // "default"' <<< "$cache")")
               while IFS= read -r -d '' p; do args+=(--path "$p"); done < <(jq -j '.paths[]? | ., "\u0000"' <<< "$cache")
               [[ "$(jq -r .untracked <<< "$cache")" != true ]] || args+=(--untracked)
               rm -f "$scratch/cache/$idx.zip"
@@ -253,7 +302,7 @@ jobs:
             while IFS= read -r artifact; do
               [[ "$(jq -r --arg when "$outcome" '.[$when]' <<< "$artifact")" == true ]] || continue
               idx="$(jq -er .index <<< "$artifact")"
-              args=(artifacts-uploader --url "$base/artifacts/$idx" --id "$job_id" --token "$helper_token" --name "$(jq -r .name <<< "$artifact")" --artifact-type "$(jq -r .type <<< "$artifact")" --artifact-format "$(jq -r .format <<< "$artifact")")
+              args=(artifacts-uploader --url "$base/artifacts/$idx" --id "$job_id" --token "$helper_token" --name "$(jq -r .name <<< "$artifact")" --artifact-type "$(jq -r .type <<< "$artifact")" --artifact-format "$(jq -r .format <<< "$artifact")" --compression-level "$(jq -r '.compression_level // "default"' <<< "$artifact")")
               expire="$(jq -r .expire_in <<< "$artifact")"
               [[ -z "$expire" ]] || args+=(--expire-in "$expire")
               while IFS= read -r -d '' p; do args+=(--path "$p"); done < <(jq -j '.paths[]? | ., "\u0000"' <<< "$artifact")
@@ -400,6 +449,7 @@ jobs:
           printf 'Authorization: Bearer %s\n' "$token" > "$scratch/auth-header"
           auth=(-H "@$scratch/auth-header")
           transfer=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-all-errors)
+          cache_fetch=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-connrefused)
           request=(curl --fail --silent --show-error --max-time 100 --retry 5 --retry-all-errors)
           "${request[@]}" "${auth[@]}" "$base/config" -o "$scratch/config.json"
           [[ "$(jq -er .workspace "$scratch/config.json")" == "$workspace" && "$(jq -er .executor "$scratch/config.json")" == "$EXECUTOR" ]]
@@ -424,7 +474,7 @@ jobs:
             printf '%s  %s\n' "$sha" "$scratch/gitlab-runner" | shasum -a 256 -c -
             chmod 0700 "$scratch/gitlab-runner"
           fi
-          helper_run() { (cd "$workspace" && "$scratch/gitlab-runner" "$@"); }
+          helper_run() { (cd "$workspace" && FF_USE_FASTZIP=true "$scratch/gitlab-runner" "$@"); }
 
           # Expose standard system and globally installed hosted-runner
           # tools, excluding controller-owned home and temporary paths.
@@ -452,14 +502,43 @@ jobs:
               git -C "$workspace" init --quiet
               git -C "$workspace" remote add origin "$repo"
               basic="$(printf 'gitlab-ci-token:%s' "$job_token" | base64 | tr -d '\n')"
-              args=(--no-tags)
-              if (( depth > 0 )); then args+=(--depth "$depth"); fi
+              origin="$(jq -r '.gitlab_origin // empty' "$scratch/config.json")"
+              if [[ -z "$origin" ]]; then
+                [[ "$repo" =~ ^(https?://[^/]+) ]]
+                origin="${BASH_REMATCH[1]}"
+              fi
+              git_options=(-c "http.$origin/.extraHeader=Authorization: Basic $basic"
+                -c http.followRedirects=false -c credential.helper=
+                -c protocol.file.allow=never -c protocol.ext.allow=never
+                -c protocol.ssh.allow=never -c protocol.git.allow=never)
+              if [[ "$(jq -r '.submodule_force_https // false' "$scratch/config.json")" == true ]]; then
+                gitlab_host="$(jq -er .gitlab_host "$scratch/config.json")"
+                git_options+=(-c "url.$origin/.insteadOf=git@$gitlab_host:"
+                  -c "url.$origin/.insteadOf=ssh://git@$gitlab_host/"
+                  -c "url.$origin/.insteadOf=git://$gitlab_host/")
+              fi
+              fetch_args=(--no-tags)
+              if (( depth > 0 )); then fetch_args+=(--depth "$depth"); fi
               refs=()
               while IFS= read -r ref; do refs+=("$ref"); done < <(jq -r '.refspecs[]?' "$scratch/config.json")
               if (( ${#refs[@]} == 0 )); then refs=("$sha"); fi
-              git -C "$workspace" -c "http.extraHeader=Authorization: Basic $basic" -c http.followRedirects=false -c protocol.file.allow=never fetch --quiet "${args[@]}" origin "${refs[@]}"
-              git -C "$workspace" checkout --quiet --detach "$sha"
-              unset basic
+              GIT_TERMINAL_PROMPT=0 git -C "$workspace" "${git_options[@]}" fetch --quiet "${fetch_args[@]}" origin "${refs[@]}"
+              if [[ "$(jq -r 'if has("checkout") then .checkout else true end' "$scratch/config.json")" == true ]]; then
+                lfs_skip=0
+                [[ "$(jq -r '.lfs_skip_smudge // false' "$scratch/config.json")" != true ]] || lfs_skip=1
+                GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$workspace" "${git_options[@]}" checkout --quiet --detach "$sha"
+                submodule_strategy="$(jq -r '.submodule_strategy // "none"' "$scratch/config.json")"
+                if [[ "$submodule_strategy" == normal || "$submodule_strategy" == recursive ]]; then
+                  submodule_args=(submodule update --init --jobs 4)
+                  [[ "$submodule_strategy" != recursive ]] || submodule_args+=(--recursive)
+                  submodule_depth="$(jq -r '.submodule_depth // 0' "$scratch/config.json")"
+                  if (( submodule_depth > 0 )); then submodule_args+=(--depth "$submodule_depth"); fi
+                  submodule_args+=(--)
+                  while IFS= read -r -d '' submodule_path; do submodule_args+=("$submodule_path"); done < <(jq -j '.submodule_paths[]? | ., "\u0000"' "$scratch/config.json")
+                  GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE="$lfs_skip" git -C "$workspace" "${git_options[@]}" "${submodule_args[@]}"
+                fi
+              fi
+              unset basic git_options
             fi
             unset job_token
             while IFS= read -r cache; do
@@ -467,7 +546,7 @@ jobs:
               idx="$(jq -er .index <<< "$cache")"
               alternatives="$(jq -er .alternates <<< "$cache")"
               for (( alt=0; alt<=alternatives; alt++ )); do
-                if "${transfer[@]}" -H "Authorization: Bearer $helper_token" "$base/cache/$idx/$alt" -o "$scratch/$idx.zip" 2>/dev/null; then
+                if "${cache_fetch[@]}" -H "Authorization: Bearer $helper_token" "$base/cache/$idx/$alt" -o "$scratch/$idx.zip" 2>/dev/null; then
                   helper_run cache-extractor --file "$scratch/$idx.zip" || echo "WARNING: cache extraction failed"
                   break
                 fi
@@ -501,7 +580,7 @@ jobs:
               [[ "$(jq -r .push <<< "$cache")" == true && "$(jq -r --arg when "$outcome" '.[$when]' <<< "$cache")" == true ]] || continue
               idx="$(jq -er .index <<< "$cache")"
               archive="$scratch/$idx.zip"
-              args=(cache-archiver --file "$archive" --compression-format zip)
+              args=(cache-archiver --file "$archive" --compression-format "$(jq -r '.compression_format // "zip"' <<< "$cache")" --compression-level "$(jq -r '.compression_level // "default"' <<< "$cache")")
               while IFS= read -r -d '' p; do args+=(--path "$p"); done < <(jq -j '.paths[]? | ., "\u0000"' <<< "$cache")
               [[ "$(jq -r .untracked <<< "$cache")" != true ]] || args+=(--untracked)
               rm -f "$archive"
@@ -510,7 +589,7 @@ jobs:
             while IFS= read -r artifact; do
               [[ "$(jq -r --arg when "$outcome" '.[$when]' <<< "$artifact")" == true ]] || continue
               idx="$(jq -er .index <<< "$artifact")"
-              args=(artifacts-uploader --url "$base/artifacts/$idx" --id "$job_id" --token "$helper_token" --name "$(jq -r .name <<< "$artifact")" --artifact-type "$(jq -r .type <<< "$artifact")" --artifact-format "$(jq -r .format <<< "$artifact")")
+              args=(artifacts-uploader --url "$base/artifacts/$idx" --id "$job_id" --token "$helper_token" --name "$(jq -r .name <<< "$artifact")" --artifact-type "$(jq -r .type <<< "$artifact")" --artifact-format "$(jq -r .format <<< "$artifact")" --compression-level "$(jq -r '.compression_level // "default"' <<< "$artifact")")
               expire="$(jq -r .expire_in <<< "$artifact")"
               [[ -z "$expire" ]] || args+=(--expire-in "$expire")
               while IFS= read -r -d '' p; do args+=(--path "$p"); done < <(jq -j '.paths[]? | ., "\u0000"' <<< "$artifact")
@@ -674,6 +753,7 @@ jobs:
                 }
               } finally { $stream.Dispose() }
             }
+            $env:FF_USE_FASTZIP = 'true'
             $script:traceReady = $true
             Push-Location $workspace
             try {
@@ -681,12 +761,30 @@ jobs:
                 Native git @('init','--quiet')
                 Native git @('remote','add','origin',$config.repository)
                 $basic = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("gitlab-ci-token:$($config.job_token)"))
-                $fetch = @('-c',"http.extraHeader=Authorization: Basic $basic",'-c','http.followRedirects=false','fetch','--quiet','--no-tags')
+                $origin = $config.gitlab_origin ?? ([uri]$config.repository).GetLeftPart([System.UriPartial]::Authority)
+                $gitOptions = @('-c',"http.$origin/.extraHeader=Authorization: Basic $basic",'-c','http.followRedirects=false','-c','credential.helper=','-c','protocol.file.allow=never','-c','protocol.ext.allow=never','-c','protocol.ssh.allow=never','-c','protocol.git.allow=never')
+                if ($config.submodule_force_https) {
+                  $gitOptions += @('-c',"url.$origin/.insteadOf=git@$($config.gitlab_host):",'-c',"url.$origin/.insteadOf=ssh://git@$($config.gitlab_host)/",'-c',"url.$origin/.insteadOf=git://$($config.gitlab_host)/")
+                }
+                $fetch = $gitOptions + @('fetch','--quiet','--no-tags')
                 if ($config.depth -gt 0) { $fetch += @('--depth',[string]$config.depth) }
                 $refs = @($config.refspecs | Where-Object { $_ })
                 if ($refs.Count -eq 0) { $refs = @($config.sha) }
+                $env:GIT_TERMINAL_PROMPT = '0'
                 Native git ($fetch + @('origin') + $refs)
-                Native git @('checkout','--quiet','--detach',$config.sha)
+                if ($config.checkout -ne $false) {
+                  $env:GIT_LFS_SKIP_SMUDGE = if ($config.lfs_skip_smudge) { '1' } else { '0' }
+                  Native git ($gitOptions + @('checkout','--quiet','--detach',$config.sha))
+                  if ($config.submodule_strategy -in @('normal','recursive')) {
+                    $submoduleArgs = @('submodule','update','--init','--jobs','4')
+                    if ($config.submodule_strategy -eq 'recursive') { $submoduleArgs += '--recursive' }
+                    if ($config.submodule_depth -gt 0) { $submoduleArgs += @('--depth',[string]$config.submodule_depth) }
+                    Native git ($gitOptions + $submoduleArgs + @('--') + @($config.submodule_paths | Where-Object { $_ }))
+                  }
+                  Remove-Item Env:GIT_LFS_SKIP_SMUDGE -ErrorAction SilentlyContinue
+                }
+                Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
+                Remove-Variable basic,gitOptions,fetch
               }
               foreach ($cache in $config.caches) {
                 if (!$cache.pull) { continue }
@@ -733,7 +831,7 @@ jobs:
                 if (!$cache.push -or !$cache.$outcome) { continue }
                 $archive = "$scratch/cache-$($cache.index).zip"
                 Remove-Item $archive -ErrorAction SilentlyContinue
-                $argsList = @('cache-archiver','--file',$archive,'--compression-format','zip')
+                $argsList = @('cache-archiver','--file',$archive,'--compression-format',($cache.compression_format ?? 'zip'),'--compression-level',($cache.compression_level ?? 'default'))
                 foreach ($path in $cache.paths) { $argsList += @('--path',$path) }
                 if ($cache.untracked) { $argsList += '--untracked' }
                 try {
@@ -743,7 +841,7 @@ jobs:
               }
               foreach ($artifact in $config.artifacts) {
                 if (!$artifact.$outcome) { continue }
-                $argsList = @('artifacts-uploader','--url',"$base/artifacts/$($artifact.index)",'--id',[string]$config.job_id,'--token',$auth.helper_token,'--name',$artifact.name,'--artifact-type',$artifact.type,'--artifact-format',$artifact.format)
+                $argsList = @('artifacts-uploader','--url',"$base/artifacts/$($artifact.index)",'--id',[string]$config.job_id,'--token',$auth.helper_token,'--name',$artifact.name,'--artifact-type',$artifact.type,'--artifact-format',$artifact.format,'--compression-level',($artifact.compression_level ?? 'default'))
                 foreach ($path in $artifact.paths) { $argsList += @('--path',$path) }
                 foreach ($path in $artifact.exclude) { $argsList += @('--exclude',$path) }
                 if ($artifact.expire_in) { $argsList += @('--expire-in',$artifact.expire_in) }

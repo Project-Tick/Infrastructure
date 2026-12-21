@@ -31,11 +31,12 @@ type TraceCoordinator interface {
 }
 
 type runnerRuntime struct {
-	transfers             TransferCoordinator
-	cipher                *execution.PayloadCipher
-	coordinator           TraceCoordinator
-	cacheDir, artifactDir string
-	maxTransfer, maxCache int64
+	transfers                 TransferCoordinator
+	cipher                    *execution.PayloadCipher
+	coordinator               TraceCoordinator
+	cacheDir, artifactDir     string
+	maxTransfer, maxCache     int64
+	allowedPrivilegedServices []string
 }
 type ExecutionAPI struct {
 	pool      *pgxpool.Pool
@@ -67,7 +68,7 @@ func (a *ExecutionAPI) AddRunner(profile config.RunnerConfig, coordinator TraceC
 	if maxCache == 0 {
 		maxCache = 4 << 30
 	}
-	a.runners[profile.SystemID] = runnerRuntime{cipher: cipher, coordinator: coordinator, transfers: transfer, cacheDir: profile.CacheDirectory, artifactDir: profile.ArtifactDirectory, maxTransfer: maxTransfer, maxCache: maxCache}
+	a.runners[profile.SystemID] = runnerRuntime{cipher: cipher, coordinator: coordinator, transfers: transfer, cacheDir: profile.CacheDirectory, artifactDir: profile.ArtifactDirectory, maxTransfer: maxTransfer, maxCache: maxCache, allowedPrivilegedServices: profile.AllowedPrivilegedServices}
 	return nil
 }
 
@@ -204,6 +205,11 @@ func (a *ExecutionAPI) config(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unsupported job", http.StatusUnprocessableEntity)
 		return
 	}
+	runtime, ok := a.runtime(w, rec)
+	if !ok {
+		return
+	}
+	cfg.AllowPrivilegedServices(runtime.allowedPrivilegedServices)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(cfg)
 }

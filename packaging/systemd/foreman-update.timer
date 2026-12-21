@@ -1,5 +1,5 @@
 [Unit]
-Description=Check Foreman's protected GitLab branch for a successful package
+Description=Check Foreman's protected GitLab branch for a successful build
 
 [Timer]
 OnBootSec=30s
