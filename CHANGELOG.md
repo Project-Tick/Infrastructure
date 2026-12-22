@@ -27,3 +27,5 @@
 - Added typed job inputs, GitLab Functions through the verified Step Runner compatibility CLI, Docker platform and user options, service health-check ports and debug logs, SHA-256 repositories, native Git clone and safe extra Git flags, and configurable after-script error handling.
 - Added Git LFS pull filters, separate script and after-script timeouts with GitLab timeout failure classification, and GitHub Actions workflow run URLs in job traces.
 - Improved trace resilience with log truncation, final status delivery after trace failures, and direct artifact dependency downloads with upstream retry settings and enforced download size limits.
+- Added opt-in privileged Docker build and service containers with per-profile image allowlists and a service privilege override.
+- Added static Docker registry authentication through DOCKER_AUTH_CONFIG and upstream CACHE_REQUEST_TIMEOUT settings.

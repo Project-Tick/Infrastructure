@@ -148,6 +148,8 @@ func TestSubmodulesCompressionAndPrivilegedServices(t *testing.T) {
 			{Key: "GIT_SUBMODULE_PATHS", Value: "libs"},
 			{Key: "CACHE_COMPRESSION_FORMAT", Value: "zipzstd"},
 			{Key: "CACHE_COMPRESSION_LEVEL", Value: "fast"},
+			{Key: "CACHE_REQUEST_TIMEOUT", Value: "25"},
+			{Key: "DOCKER_AUTH_CONFIG", Value: `{"auths":{"registry.example.org":{"auth":"dXNlcjpwYXNz"}},"credsStore":"untrusted"}`},
 			{Key: "ARTIFACT_COMPRESSION_LEVEL", Value: "fastest"},
 		},
 		Cache:     spec.Caches{{Key: "test", Paths: spec.ArtifactPaths{"cache"}}},
@@ -164,12 +166,24 @@ func TestSubmodulesCompressionAndPrivilegedServices(t *testing.T) {
 	if cfg.Caches[0].CompressionFormat != "zipzstd" || cfg.Caches[0].CompressionLevel != "fast" || cfg.Artifacts[0].CompressionLevel != "fastest" {
 		t.Fatal("compression options missing")
 	}
-	if cfg.Services[0].Privileged || cfg.Services[1].Privileged {
+	if cfg.CacheRequestTimeout != 25 || cfg.DockerAuth["registry.example.org"].Auth != "dXNlcjpwYXNz" {
+		t.Fatal("cache timeout or static Docker auth missing")
+	}
+	if cfg.Privileged || cfg.Services[0].Privileged || cfg.Services[1].Privileged {
 		t.Fatal("privileged service enabled by default")
 	}
-	cfg.AllowPrivilegedServices([]string{"docker:*-dind"})
+	cfg.ApplyDockerPrivileges(false, nil, nil, []string{"docker:*-dind"})
 	if !cfg.Services[0].Privileged || cfg.Services[1].Privileged {
 		t.Fatal("privileged service allowlist not honored")
+	}
+	cfg.ApplyDockerPrivileges(true, nil, nil, nil)
+	if !cfg.Privileged || !cfg.Services[0].Privileged || !cfg.Services[1].Privileged {
+		t.Fatal("full privileged Docker mode not applied")
+	}
+	disabled := false
+	cfg.ApplyDockerPrivileges(true, &disabled, []string{"registry.example.org/**"}, nil)
+	if cfg.Privileged || cfg.Services[0].Privileged || cfg.Services[1].Privileged {
+		t.Fatal("privileged image or service restriction not honored")
 	}
 }
 

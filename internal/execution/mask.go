@@ -18,11 +18,14 @@ package execution
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/docker/cli/cli/config/types"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 )
 
@@ -55,6 +58,21 @@ func LimitTrace(masked []byte, offset, limit int64, final bool) []byte {
 func MaskedValues(job *spec.Job) []string {
 	values := append(job.Variables.Masked(), job.Variables.Expand().Masked()...)
 	values = append(values, job.Token, job.JobScopedRunnerToken)
+	// Docker auth may be a multiline JSON variable. Mask its individual
+	// credentials as well as their encoded form.
+	var dockerConfig struct {
+		Auths map[string]types.AuthConfig `json:"auths"`
+	}
+	if json.Unmarshal([]byte(job.Variables.Expand().Value("DOCKER_AUTH_CONFIG")), &dockerConfig) == nil {
+		for _, auth := range dockerConfig.Auths {
+			values = append(values, auth.Auth, auth.Password, auth.IdentityToken, auth.RegistryToken)
+			if decoded, err := base64.StdEncoding.DecodeString(auth.Auth); err == nil {
+				if _, password, ok := strings.Cut(string(decoded), ":"); ok {
+					values = append(values, password)
+				}
+			}
+		}
+	}
 	for _, service := range job.Services {
 		values = append(values, service.Variables.Masked()...)
 		values = append(values, service.Variables.ExpandWith(job.Variables.Expand()).Masked()...)

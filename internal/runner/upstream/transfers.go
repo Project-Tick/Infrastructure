@@ -284,6 +284,18 @@ func (c *Coordinator) UploadArtifact(job *spec.Job, plan ArtifactPlan, filename,
 	return state, err
 }
 
+func CacheRequestTimeout(job *spec.Job, workspace, executor string) int {
+	return cacheTimeoutMinutes(jobBuildFor(job, workspace, executor).Settings())
+}
+
+func cacheTimeoutMinutes(settings common.BuildSettings) int {
+	if settings.CacheRequestTimeout <= 0 {
+		return common.DefaultCacheRequestTimeout
+	}
+	// A transfer cannot outlive GitHub Actions' six-hour job limit.
+	return min(settings.CacheRequestTimeout, 360)
+}
+
 func ArtifactDirectDownload(job *spec.Job, workspace, executor string) bool {
 	return jobBuildFor(job, workspace, executor).Settings().ArtifactDirectDownload
 }

@@ -37,6 +37,9 @@ runner:
 runners:
   - enabled: true
     executor: docker
+    privileged: true
+    allowed_privileged_images: []
+    allowed_privileged_services: []
     token: docker-token
     system_id: s_docker
     default_label: ubuntu-latest
@@ -64,7 +67,7 @@ runners:
 	}
 	profiles := cfg.EnabledRunners()
 	if len(profiles) != 2 || profiles[0].Tag != "foreman" || profiles[1].Tag != "foreman-win32" ||
-		len(profiles[0].AllowedProjectIDs) != 0 || cfg.WithRunner(profiles[1]).GitLab.RunnerToken != "windows-token" ||
+		len(profiles[0].AllowedProjectIDs) != 0 || !profiles[0].Privileged || cfg.WithRunner(profiles[1]).GitLab.RunnerToken != "windows-token" ||
 		cfg.GitHub.OIDCAudience != cfg.HTTP.BaseURL {
 		t.Fatal("incorrect independent group runner configuration")
 	}
@@ -72,6 +75,8 @@ runners:
 		strings.ReplaceAll(source, "windows-token", "docker-token"),
 		strings.ReplaceAll(source, "windows-latest", "ubuntu-latest"),
 		strings.ReplaceAll(source, "s_windows", "s_docker"),
+		strings.Replace(source, "executor: windows", "executor: windows\n    privileged: true", 1),
+		strings.Replace(source, "allowed_privileged_images: []", "allowed_privileged_images: [\"[\"]", 1),
 	} {
 		if _, err := load(invalid); err == nil {
 			t.Fatal("invalid runner profile accepted")

@@ -358,6 +358,13 @@ func (a *ExecutionAPI) cachePath(w http.ResponseWriter, r *http.Request, upload 
 		http.Error(w, "Cache operation denied", http.StatusForbidden)
 		return "", runnerRuntime{}, false
 	}
+	deadline := time.Now().Add(time.Duration(upstream.CacheRequestTimeout(job, upstream.Workspace(rec.Executor, rec.ID), rec.Executor)) * time.Minute)
+	if rec.DeadlineAt.Valid && rec.DeadlineAt.Time.Before(deadline) {
+		deadline = rec.DeadlineAt.Time
+	}
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(deadline)
+	_ = controller.SetWriteDeadline(deadline)
 	dir := runtime.cacheDir
 	if dir == "" {
 		dir = "/var/lib/foreman/cache"

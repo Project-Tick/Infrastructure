@@ -159,7 +159,9 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 	cfg.Runner.ArtifactDirectory = t.TempDir()
 	cfg.Runner.MaxTransferBytes = 1 << 20
 	cfg.Runner.MaxCacheBytes = 2 << 20
-	cfg.Runner.AllowedProjectIDs = []int64{9}
+	cfg.Runner.Privileged = true
+	// An empty project allowlist uses the GitLab group registration scope.
+	cfg.Runner.AllowedProjectIDs = nil
 	cfg.Runner.AllowedLabels = []string{"ubuntu-24.04"}
 	cfg.Runner.DefaultLabel = "ubuntu-24.04"
 	cfg.HTTP.BaseURL = "http://127.0.0.1:8080"
@@ -293,6 +295,13 @@ func TestDurableExecutionLifecycle(t *testing.T) {
 	configBody := call("GET", "/config", auth.Token, nil, nil, 200)
 	if bytes.Contains(configBody, []byte("manager-only")) || !bytes.Contains(configBody, []byte("job-token")) {
 		t.Fatal("unexpected job configuration credentials")
+	}
+	var jobConfig upstream.JobConfig
+	if err := json.Unmarshal(configBody, &jobConfig); err != nil {
+		t.Fatal(err)
+	}
+	if !jobConfig.Privileged || len(jobConfig.Services) != 1 || !jobConfig.Services[0].Privileged {
+		t.Fatal("group runner privilege settings did not reach the worker")
 	}
 	script := call("GET", "/script", auth.Token, nil, nil, 200)
 	if !bytes.Contains(script, []byte("echo hello")) || bytes.Contains(script, []byte("manager-only")) {

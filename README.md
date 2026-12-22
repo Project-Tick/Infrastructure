@@ -58,11 +58,21 @@ build-windows:
 
 Set `FOREMAN_RUNNER` in a job to override the default label within the selected profile's platform and allowlist. Shell profiles reject `image` and Docker services. Use a separate runner registration per profile. An empty project allowlist delegates scope to GitLab's registration; a nonempty list restricts it further. Use the `runners` examples in config.example.yaml and keep the base64-encoded 32-byte payload encryption key stable.
 
+For a trusted group runner that requires full Docker privileges, use its group runner authentication token and set the following in its Docker profile. GitLab's group registration determines which projects can schedule jobs. Empty privileged image lists allow every build and service image.
+
+```yaml
+allowed_project_ids: []
+privileged: true
+allowed_privileged_images: []
+services_privileged: true
+allowed_privileged_services: []
+```
+
 Create a GitHub App installed on the repository associated with the software project, with Actions read/write permissions. Configure the App ID, installation ID, private key path, repository name and numeric ID, workflow ref and OIDC audience. Install `.github/workflows/execute.yml` in that repository. The public Foreman URL and audience are provided by the server during workflow dispatch. GitHub installation and GitLab runner tokens stay on Foreman. Enable profiles only after setup, and run `foreman-ctl verify-runner`.
 
 Use a GitLab API token scoped to the target project or group for job reconciliation. GitHub Actions use must comply with the [GitHub Actions terms](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features).
 
-The execution workflow uses the pinned official GitLab Runner helper v19.7.0 for archive formats and dependency extraction. Artifact and report uploads are forwarded to GitLab with the coordinator's job token. Live traces preserve complete lines and UTF-8 characters across transfer boundaries, mask secrets before forwarding output, and stream unusually long lines in bounded segments. All executor workflows emit GitLab-compatible timed sections and job outcomes. Each job trace includes a direct GitHub Actions workflow run URL. Foreman also reports orchestration failures and execution deadlines directly to the coordinator. The central cache uses project- and protected-ref-scoped keys, fallback keys and configured storage limits. Linux services share a dedicated Docker network, aliases and the job workspace. The build image pull overlaps cache/dependency restoration, and service health checks run concurrently. Docker jobs use the configured image user and prepare writable checkout and temporary directories before execution. Cache compression supports zip, zipzstd and tarzstd plus compression levels. A Docker profile can opt in to privileged services using `allowed_privileged_services` image patterns (for example `docker:*-dind-rootless`); privileged services are disabled by default and should be limited to runner registrations for trusted jobs. The build container remains unprivileged and has no host Docker socket. The application credentials remain outside the user container. GitLab evaluates Pages jobs and publishes their uploaded public-directory artifacts.
+The execution workflow uses the pinned official GitLab Runner helper v19.7.0 for archive formats and dependency extraction. Artifact and report uploads are forwarded to GitLab with the coordinator's job token. Live traces preserve complete lines and UTF-8 characters across transfer boundaries, mask secrets before forwarding output, and stream unusually long lines in bounded segments. All executor workflows emit GitLab-compatible timed sections and job outcomes. Each job trace includes a direct GitHub Actions workflow run URL. Foreman also reports orchestration failures and execution deadlines directly to the coordinator. The central cache uses project- and protected-ref-scoped keys, fallback keys and configured storage limits. Linux services share a dedicated Docker network, aliases and the job workspace. The build image pull overlaps cache/dependency restoration, and service health checks run concurrently. Docker jobs use the configured image user and prepare writable checkout and temporary directories before execution. Cache compression supports zip, zipzstd and tarzstd plus compression levels. Docker profiles support `privileged: true` for build and service containers, `allowed_privileged_images` and `allowed_privileged_services` image patterns, and an optional `services_privileged` override. Existing service-only allowlists remain supported. Privileged mode is disabled by default. Use a trusted project or group runner because privileged containers can gain access to the hosted VM and its job-control credentials. The host Docker socket is not mounted. GitLab evaluates Pages jobs and publishes their uploaded public-directory artifacts.
 
 ### GitLab CI/CD compatibility
 
@@ -75,7 +85,7 @@ GitLab evaluates pipeline-level keywords, including `workflow`, `rules`, `includ
 | `run` | GitLab Functions through the official Step Runner v0.46.0 compatibility CLI, installed with pinned checksums. Native gRPC execution is pending. The compatibility CLI exposes only the upstream-supported environment and job-variable prefixes to expressions. |
 | `image:docker`, `services:docker` | Platform and user overrides, entrypoints, service commands, aliases and pull policies. Non-native image architectures require emulation on the selected hosted runner. Shell profiles reject container options. |
 | Service health and debug logs | `HEALTHCHECK_TCP_PORT`, exposed TCP ports, and `CI_DEBUG_SERVICES`. |
-| `artifacts`, `cache`, `dependencies`, `pages` | Official helper archives, report uploads, dependency downloads (including `ARTIFACT_DIRECT_DOWNLOAD` and `ARTIFACT_DOWNLOAD_ATTEMPTS`), cache policies and fallback keys. Cache storage is always isolated by project and protected-ref status. |
+| `artifacts`, `cache`, `dependencies`, `pages` | Official helper archives, report uploads, dependency downloads (including `ARTIFACT_DIRECT_DOWNLOAD` and `ARTIFACT_DOWNLOAD_ATTEMPTS`), cache policies, request timeouts and fallback keys. Cache storage is always isolated by project and protected-ref status. |
 | Git checkout | SHA-1 and SHA-256 repositories, fetch/clone/empty/none strategies, checkout suppression, shallow history, LFS smudge and pull include/exclude flags, normal/recursive submodules, submodule paths and HTTPS rewrites. |
 | Native clone | `FF_USE_GIT_NATIVE_CLONE` with Git 2.49+; older Git uses init/fetch. |
 | Git extra flags | Supported fetch, clone and submodule flags cover tags, pruning, verbosity, depth and parallelism, plus remote submodule checkout. Host paths, arbitrary remotes, transport executables and Git configuration injection are rejected. |
@@ -84,11 +94,11 @@ GitLab evaluates pipeline-level keywords, including `workflow`, `rules`, `includ
 
 Remaining compatibility work, checked against the [GitLab YAML reference](https://docs.gitlab.com/ci/yaml/), [runner variables](https://docs.gitlab.com/ci/runners/configure_runners/) and [advanced runner configuration](https://docs.gitlab.com/runner/configuration/advanced-configuration/):
 
-- Private registry `DOCKER_AUTH_CONFIG` authentication and credential helpers beyond coordinator-provided credentials.
+- Private registry credential helpers. Static `DOCKER_AUTH_CONFIG` entries and coordinator credentials are supported.
 - External `secrets` providers (Vault, AWS, Azure, Google Cloud and GitLab Secrets Manager), source `hooks:pre_get_sources_script`, native step gRPC execution, and runtime environment suspension.
 - Graceful cancellation including canceled-job `after_script`, interactive web terminals and `CI_DEBUG_TRACE` with safe masking.
 - Custom `GIT_CLONE_PATH`, arbitrary Git flags, persistent worktree and cleanup semantics. Fresh hosted workspaces cannot reuse previous checkouts.
-- `GET_SOURCES_ATTEMPTS`, `RESTORE_CACHE_ATTEMPTS`, `EXECUTOR_JOB_SECTION_ATTEMPTS`, `CACHE_REQUEST_TIMEOUT`, transfer progress intervals, provider-backed distributed caching and parallel artifact/cache transfers.
+- `GET_SOURCES_ATTEMPTS`, `RESTORE_CACHE_ATTEMPTS`, `EXECUTOR_JOB_SECTION_ATTEMPTS`, transfer progress intervals, provider-backed distributed caching and parallel artifact/cache transfers.
 - Kubernetes and non-Linux Docker executor options are outside the configured executor set. Hosted runner capacity and runtime limits also apply.
 
 The single-CPU ubuntu-slim runner is unsupported. Windows and macOS paths require hosted-runner validation before production use.

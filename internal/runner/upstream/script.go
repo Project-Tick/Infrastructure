@@ -18,6 +18,7 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"path"
@@ -27,6 +28,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bmatcuk/doublestar/v4"
+	"github.com/docker/cli/cli/config/types"
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/shells"
@@ -39,48 +42,51 @@ var dockerUser = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*(?::[A-Za-z0-9_
 var dockerPlatform = regexp.MustCompile(`^(?:linux/)?(?:amd64|x86_64|arm64|aarch64|386|i386|arm|ppc64|ppc64le|s390x|riscv64|mips64|mips64le|loong64)(?:/[a-z0-9][a-z0-9_.-]*)?$`)
 
 type JobConfig struct {
-	Workspace                string             `json:"workspace"`
-	Executor                 string             `json:"executor"`
-	Entrypoint               []string           `json:"entrypoint"`
-	PullPolicies             []string           `json:"pull_policies"`
-	Image                    string             `json:"image"`
-	ImagePlatform            string             `json:"image_platform"`
-	ImageUser                string             `json:"image_user"`
-	Repository               string             `json:"repository"`
-	ObjectFormat             string             `json:"object_format"`
-	SHA                      string             `json:"sha"`
-	JobToken                 string             `json:"job_token"`
-	GitStrategy              string             `json:"git_strategy"`
-	NativeClone              bool               `json:"native_clone"`
-	CloneFlags               []string           `json:"clone_flags"`
-	Checkout                 bool               `json:"checkout"`
-	GitLabOrigin             string             `json:"gitlab_origin"`
-	GitLabHost               string             `json:"gitlab_host"`
-	SubmoduleStrategy        string             `json:"submodule_strategy"`
-	SubmoduleDepth           int                `json:"submodule_depth"`
-	SubmodulePaths           []string           `json:"submodule_paths"`
-	SubmoduleForceHTTPS      bool               `json:"submodule_force_https"`
-	SubmoduleFlags           []string           `json:"submodule_flags"`
-	FetchFlags               []string           `json:"fetch_flags"`
-	LFSSkipSmudge            bool               `json:"lfs_skip_smudge"`
-	LFSPullFlags             []string           `json:"lfs_pull_flags"`
-	Depth                    int                `json:"depth"`
-	Refspecs                 []string           `json:"refspecs"`
-	Timeout                  int                `json:"timeout"`
-	ScriptTimeout            int                `json:"script_timeout"`
-	AfterScriptTimeout       int                `json:"after_script_timeout"`
-	AfterTimeoutExplicit     bool               `json:"after_timeout_explicit"`
-	AfterScriptIgnoreErrors  bool               `json:"after_script_ignore_errors"`
-	DebugServices            bool               `json:"debug_services"`
-	UseStepRunner            bool               `json:"use_step_runner"`
-	JobID                    int64              `json:"job_id"`
-	Artifacts                []ArtifactPlan     `json:"artifacts"`
-	ArtifactDirectDownload   bool               `json:"artifact_direct_download"`
-	ArtifactDownloadAttempts int                `json:"artifact_download_attempts"`
-	Dependencies             []DependencyPlan   `json:"dependencies"`
-	Caches                   []CachePlan        `json:"caches"`
-	Services                 []ServicePlan      `json:"services"`
-	Credentials              []spec.Credentials `json:"credentials"`
+	Workspace                string                      `json:"workspace"`
+	Executor                 string                      `json:"executor"`
+	Entrypoint               []string                    `json:"entrypoint"`
+	PullPolicies             []string                    `json:"pull_policies"`
+	Image                    string                      `json:"image"`
+	ImagePlatform            string                      `json:"image_platform"`
+	Privileged               bool                        `json:"privileged"`
+	ImageUser                string                      `json:"image_user"`
+	Repository               string                      `json:"repository"`
+	ObjectFormat             string                      `json:"object_format"`
+	SHA                      string                      `json:"sha"`
+	JobToken                 string                      `json:"job_token"`
+	GitStrategy              string                      `json:"git_strategy"`
+	NativeClone              bool                        `json:"native_clone"`
+	CloneFlags               []string                    `json:"clone_flags"`
+	Checkout                 bool                        `json:"checkout"`
+	GitLabOrigin             string                      `json:"gitlab_origin"`
+	GitLabHost               string                      `json:"gitlab_host"`
+	SubmoduleStrategy        string                      `json:"submodule_strategy"`
+	SubmoduleDepth           int                         `json:"submodule_depth"`
+	SubmodulePaths           []string                    `json:"submodule_paths"`
+	SubmoduleForceHTTPS      bool                        `json:"submodule_force_https"`
+	SubmoduleFlags           []string                    `json:"submodule_flags"`
+	FetchFlags               []string                    `json:"fetch_flags"`
+	LFSSkipSmudge            bool                        `json:"lfs_skip_smudge"`
+	LFSPullFlags             []string                    `json:"lfs_pull_flags"`
+	Depth                    int                         `json:"depth"`
+	Refspecs                 []string                    `json:"refspecs"`
+	Timeout                  int                         `json:"timeout"`
+	ScriptTimeout            int                         `json:"script_timeout"`
+	AfterScriptTimeout       int                         `json:"after_script_timeout"`
+	AfterTimeoutExplicit     bool                        `json:"after_timeout_explicit"`
+	AfterScriptIgnoreErrors  bool                        `json:"after_script_ignore_errors"`
+	DebugServices            bool                        `json:"debug_services"`
+	UseStepRunner            bool                        `json:"use_step_runner"`
+	JobID                    int64                       `json:"job_id"`
+	Artifacts                []ArtifactPlan              `json:"artifacts"`
+	ArtifactDirectDownload   bool                        `json:"artifact_direct_download"`
+	ArtifactDownloadAttempts int                         `json:"artifact_download_attempts"`
+	Dependencies             []DependencyPlan            `json:"dependencies"`
+	Caches                   []CachePlan                 `json:"caches"`
+	Services                 []ServicePlan               `json:"services"`
+	DockerAuth               map[string]types.AuthConfig `json:"docker_auth,omitempty"`
+	CacheRequestTimeout      int                         `json:"cache_request_timeout"`
+	Credentials              []spec.Credentials          `json:"credentials"`
 }
 
 // Resolve job inputs once before validating and persisting the job, so
@@ -417,9 +423,22 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 			dependencies = append(dependencies, DependencyPlan{ID: dep.ID})
 		}
 	}
+	var dockerAuth map[string]types.AuthConfig
+	if raw := vars.Value("DOCKER_AUTH_CONFIG"); executor == "docker" && raw != "" {
+		// Only static auth entries are passed to Docker. Job-provided credential
+		// helpers and stores must never execute on the trusted workflow host.
+		var config struct {
+			Auths map[string]types.AuthConfig `json:"auths"`
+		}
+		if err := json.Unmarshal([]byte(raw), &config); err != nil {
+			return JobConfig{}, fmt.Errorf("invalid_docker_auth_config")
+		}
+		dockerAuth = config.Auths
+	}
 	settings := jobBuildFor(job, workspace, executor).Settings()
 	return JobConfig{
 		ArtifactDirectDownload: settings.ArtifactDirectDownload, ArtifactDownloadAttempts: settings.ArtifactDownloadAttempts,
+		DockerAuth: dockerAuth, CacheRequestTimeout: cacheTimeoutMinutes(settings),
 		Workspace: workspace, Executor: executor, Image: image, ImagePlatform: platform, ImageUser: user,
 		Repository: repo.String(), ObjectFormat: objectFormat, SHA: job.GitInfo.Sha, JobToken: job.Token,
 		GitStrategy: strategy, NativeClone: nativeClone, CloneFlags: cloneFlags, Checkout: checkout,
@@ -433,21 +452,32 @@ func ValidateForExecutor(job *spec.Job, label, gitlabURL, executor, id string) (
 	}, nil
 }
 
-// AllowPrivilegedServices applies the administrator's explicit image allowlist
-// to the requested services. The build container remains unprivileged.
-func (job *JobConfig) AllowPrivilegedServices(patterns []string) {
+// ApplyDockerPrivileges resolves runner-owned settings for the build and services.
+// Existing service allowlists remain an opt-in when services_privileged is unset.
+func (job *JobConfig) ApplyDockerPrivileges(privileged bool, servicesPrivileged *bool, images, services []string) {
 	if job.Executor != "docker" {
 		return
 	}
+	job.Privileged = privileged && matchesPrivilegedImage(job.Image, images)
+	enableServices := privileged || len(services) > 0
+	if servicesPrivileged != nil {
+		enableServices = *servicesPrivileged
+	}
 	for i := range job.Services {
-		for _, pattern := range patterns {
-			matched, _ := path.Match(pattern, job.Services[i].Image)
-			if matched {
-				job.Services[i].Privileged = true
-				break
-			}
+		job.Services[i].Privileged = enableServices && matchesPrivilegedImage(job.Services[i].Image, services)
+	}
+}
+
+func matchesPrivilegedImage(image string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	for _, pattern := range patterns {
+		if matched, _ := doublestar.Match(pattern, image); matched {
+			return true
 		}
 	}
+	return false
 }
 
 func Script(ctx context.Context, job *spec.Job, stage common.BuildStage) (string, error) {

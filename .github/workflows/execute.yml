@@ -78,9 +78,10 @@ jobs:
           unset oidc ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           auth=(-H "Authorization: Bearer $token")
           request=(curl --fail --silent --show-error --max-time 90 --retry 5 --retry-all-errors)
-          transfer=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-all-errors)
-          cache_fetch=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-connrefused)
           "${request[@]}" "${auth[@]}" "$base/config" -o "$scratch/config.json"
+          cache_timeout="$(jq -r '((.cache_request_timeout // 10) | if . > 0 then . else 10 end) * 60' "$scratch/config.json")"
+          transfer=(curl --fail --silent --show-error --max-time "$cache_timeout" --retry 2 --retry-all-errors)
+          cache_fetch=(curl --fail --silent --show-error --max-time "$cache_timeout" --retry 2 --retry-connrefused)
           artifact_attempts="$(jq -r '.artifact_download_attempts // 1' "$scratch/config.json")"
           artifact_direct=()
           if [[ "$(jq -r 'if has("artifact_direct_download") then .artifact_direct_download else true end' "$scratch/config.json")" == true ]]; then artifact_direct=(--direct-download); fi
@@ -244,16 +245,11 @@ jobs:
             fi
             unset job_token
 
-            # Registry credentials are used only by the trusted host Docker
-            # client and are never mounted into any build container.
-            while IFS= read -r cred; do
-              if [[ "$(jq -r .type <<< "$cred")" == registry ]]; then
-                registry="$(jq -er .url <<< "$cred")"
-                username="$(jq -er .username <<< "$cred")"
-                if [[ "$image" != "$registry/"* ]] && ! jq -e --arg registry "$registry/" 'any(.services[]?; .image | startswith($registry))' "$scratch/config.json" >/dev/null; then continue; fi
-                jq -r .password <<< "$cred" | docker login --username "$username" --password-stdin "$registry" >/dev/null 2>&1
-              fi
-            done < <(jq -c '.credentials[]?' "$scratch/config.json")
+            # Merge coordinator credentials with static job credentials, which
+            # take precedence. No job-configured credential helper is executed.
+            jq '{auths: ((reduce (.credentials[]? | select(.type == "registry")) as $cred
+              ({}; .[$cred.url] = {auth: (($cred.username + ":" + $cred.password) | @base64)}))
+              + (.docker_auth // {}))}' "$scratch/config.json" > "$DOCKER_CONFIG/config.json"
 
             mapfile -t main_policies < <(jq -r '.pull_policies[]' "$scratch/config.json")
             : > "$scratch/image-pull.log"
@@ -434,6 +430,12 @@ jobs:
             chmod 0644 "$scratch/entry.sh"
             mapfile -d '' -t image_entrypoint < <(jq -j '.entrypoint[]? | ., "\u0000"' "$scratch/config.json")
             entry_options=("${image_options[@]}")
+            if [[ "$(jq -r '.privileged // false' "$scratch/config.json")" == true ]]; then
+              echo 'Using privileged Docker build container'
+              entry_options+=(--privileged)
+            else
+              entry_options+=(--security-opt no-new-privileges)
+            fi
             entry_options+=(--env "FOREMAN_AFTER_SCRIPT_IGNORE_ERRORS=$(jq -r 'if has("after_script_ignore_errors") then .after_script_ignore_errors else true end' "$scratch/config.json")")
             entry_options+=(--env "FOREMAN_SCRIPT_TIMEOUT=$(jq -r '.script_timeout // 0' "$scratch/config.json")")
             entry_options+=(--env "FOREMAN_AFTER_SCRIPT_TIMEOUT=$(jq -r '.after_script_timeout // 300' "$scratch/config.json")")
@@ -455,7 +457,6 @@ jobs:
             # The host checks out the repository before starting the job
             # container, whose effective UID can differ from the host UID.
             timeout --kill-after=30 "$timeout" docker run --rm --pull never --name "$container" --label "foreman.execution=$EXECUTION_ID" --network "$container" \
-              --security-opt no-new-privileges \
               --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/workspace \
               --mount "type=bind,source=$scratch/workspace,target=/workspace" \
               --mount "type=bind,source=$scratch/workspace.tmp,target=/workspace.tmp" \
@@ -688,10 +689,11 @@ jobs:
           unset oidc ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           printf 'Authorization: Bearer %s\n' "$token" > "$scratch/auth-header"
           auth=(-H "@$scratch/auth-header")
-          transfer=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-all-errors)
-          cache_fetch=(curl --fail --silent --show-error --max-time 660 --retry 2 --retry-connrefused)
           request=(curl --fail --silent --show-error --max-time 100 --retry 5 --retry-all-errors)
           "${request[@]}" "${auth[@]}" "$base/config" -o "$scratch/config.json"
+          cache_timeout="$(jq -r '((.cache_request_timeout // 10) | if . > 0 then . else 10 end) * 60' "$scratch/config.json")"
+          transfer=(curl --fail --silent --show-error --max-time "$cache_timeout" --retry 2 --retry-all-errors)
+          cache_fetch=(curl --fail --silent --show-error --max-time "$cache_timeout" --retry 2 --retry-connrefused)
           artifact_attempts="$(jq -r '.artifact_download_attempts // 1' "$scratch/config.json")"
           artifact_direct=()
           if [[ "$(jq -r 'if has("artifact_direct_download") then .artifact_direct_download else true end' "$scratch/config.json")" == true ]]; then artifact_direct=(--direct-download); fi
@@ -1122,6 +1124,8 @@ jobs:
             $helperHeaders = @{Authorization="Bearer $($auth.helper_token)"}
             Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN, Env:ACTIONS_ID_TOKEN_REQUEST_URL -ErrorAction SilentlyContinue
             $config = Invoke-RestMethod -Uri "$base/config" -Headers $headers
+            $cacheTimeout = 60 * ($config.cache_request_timeout ?? 10)
+            if ($cacheTimeout -le 0) { $cacheTimeout = 600 }
             # Prevent post-job archive helpers from executing repository-controlled Git hooks.
             $env:GIT_CONFIG_COUNT = '2'
             $env:GIT_CONFIG_KEY_0 = 'core.fsmonitor'
@@ -1292,7 +1296,7 @@ jobs:
                 $cacheFound = $false
                 for ($alt = 0; $alt -le $cache.alternates; $alt++) {
                   try {
-                    Invoke-WebRequest -Uri "$base/cache/$($cache.index)/$alt" -Headers $helperHeaders -OutFile $archive
+                    Invoke-WebRequest -Uri "$base/cache/$($cache.index)/$alt" -Headers $helperHeaders -TimeoutSec $cacheTimeout -OutFile $archive
                     Native $helper @('cache-extractor','--file',$archive)
                     Write-TraceText "Successfully extracted cache`n"
                     $cacheFound = $true
@@ -1386,7 +1390,7 @@ jobs:
                 if ($cache.untracked) { $argsList += '--untracked' }
                 try {
                   Native $helper $argsList
-                  if (Test-Path $archive) { Invoke-WebRequest -Method Put -Uri "$base/cache/$($cache.index)/0" -Headers $helperHeaders -InFile $archive | Out-Null; Write-TraceText "Created cache`n" }
+                  if (Test-Path $archive) { Invoke-WebRequest -Method Put -Uri "$base/cache/$($cache.index)/0" -Headers $helperHeaders -TimeoutSec $cacheTimeout -InFile $archive | Out-Null; Write-TraceText "Created cache`n" }
                 } catch { Write-TraceText "WARNING: cache upload failed`n" }
               }
               Stop-TraceSection

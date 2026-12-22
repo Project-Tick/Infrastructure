@@ -53,6 +53,9 @@ type runnerRuntime struct {
 	coordinator               TraceCoordinator
 	cacheDir, artifactDir     string
 	maxTransfer, maxCache     int64
+	privileged                bool
+	servicesPrivileged        *bool
+	allowedPrivilegedImages   []string
 	allowedPrivilegedServices []string
 }
 type ExecutionAPI struct {
@@ -85,7 +88,7 @@ func (a *ExecutionAPI) AddRunner(profile config.RunnerConfig, coordinator TraceC
 	if maxCache == 0 {
 		maxCache = 4 << 30
 	}
-	a.runners[profile.SystemID] = runnerRuntime{cipher: cipher, coordinator: coordinator, transfers: transfer, cacheDir: profile.CacheDirectory, artifactDir: profile.ArtifactDirectory, maxTransfer: maxTransfer, maxCache: maxCache, allowedPrivilegedServices: profile.AllowedPrivilegedServices}
+	a.runners[profile.SystemID] = runnerRuntime{cipher: cipher, coordinator: coordinator, transfers: transfer, cacheDir: profile.CacheDirectory, artifactDir: profile.ArtifactDirectory, maxTransfer: maxTransfer, maxCache: maxCache, privileged: profile.Privileged, servicesPrivileged: profile.ServicesPrivileged, allowedPrivilegedImages: profile.AllowedPrivilegedImages, allowedPrivilegedServices: profile.AllowedPrivilegedServices}
 	return nil
 }
 
@@ -226,7 +229,7 @@ func (a *ExecutionAPI) config(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	cfg.AllowPrivilegedServices(runtime.allowedPrivilegedServices)
+	cfg.ApplyDockerPrivileges(runtime.privileged, runtime.servicesPrivileged, runtime.allowedPrivilegedImages, runtime.allowedPrivilegedServices)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(cfg)
 }

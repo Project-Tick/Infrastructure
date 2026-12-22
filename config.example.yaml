@@ -45,7 +45,11 @@ runners:
     allowed_labels: ["ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm"]
     default_label: "ubuntu-latest"
     max_concurrent: 3
-    # Opt in only for trusted jobs requiring Docker-in-Docker.
+    # Enable for a trusted GitLab project or group runner. Empty image lists allow all images.
+    privileged: false
+    allowed_privileged_images: []
+    # Optional override. Unset inherits privileged mode or the service allowlist.
+    # services_privileged: false
     allowed_privileged_services: []
   - enabled: false
     executor: shell

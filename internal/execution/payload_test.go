@@ -119,3 +119,11 @@ func TestTraceOutputLimit(t *testing.T) {
 		t.Fatalf("final trace lost: %q", next)
 	}
 }
+
+func TestDockerAuthMasking(t *testing.T) {
+	job := &spec.Job{Variables: spec.Variables{{Key: "DOCKER_AUTH_CONFIG", Value: `{"auths":{"registry.example.org":{"auth":"dXNlcjpwYXNzd29yZA==","identitytoken":"identity-secret"}}}`}}}
+	output, _ := MaskChunk(nil, []byte("password dXNlcjpwYXNzd29yZA== identity-secret"), MaskedValues(job), true)
+	if string(output) != "[MASKED] [MASKED] [MASKED]" {
+		t.Fatal("Docker registry credentials leaked into trace")
+	}
+}

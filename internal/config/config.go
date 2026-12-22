@@ -22,11 +22,11 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/bmatcuk/doublestar/v4"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -61,6 +61,9 @@ type RunnerConfig struct {
 	ArtifactDirectory         string   `yaml:"artifact_directory"`
 	MaxTransferBytes          int64    `yaml:"max_transfer_bytes"`
 	MaxCacheBytes             int64    `yaml:"max_cache_bytes"`
+	Privileged                bool     `yaml:"privileged"`
+	ServicesPrivileged        *bool    `yaml:"services_privileged"`
+	AllowedPrivilegedImages   []string `yaml:"allowed_privileged_images"`
 	AllowedPrivilegedServices []string `yaml:"allowed_privileged_services"`
 }
 
@@ -302,15 +305,12 @@ func (cfg Config) ValidateRunner() error {
 			return fmt.Errorf("runner label does not match executor platform")
 		}
 	}
-	if len(cfg.Runner.AllowedPrivilegedServices) != 0 && cfg.Runner.Kind() != "docker" {
-		return fmt.Errorf("privileged services require a Docker runner")
+	if cfg.Runner.Kind() != "docker" && (cfg.Runner.Privileged || cfg.Runner.ServicesPrivileged != nil || len(cfg.Runner.AllowedPrivilegedImages) != 0 || len(cfg.Runner.AllowedPrivilegedServices) != 0) {
+		return fmt.Errorf("privileged mode requires a Docker runner")
 	}
-	for _, pattern := range cfg.Runner.AllowedPrivilegedServices {
-		if pattern == "" {
-			return fmt.Errorf("invalid privileged service image pattern")
-		}
-		if _, err := path.Match(pattern, "docker:dind"); err != nil {
-			return fmt.Errorf("invalid privileged service image pattern")
+	for _, pattern := range slices.Concat(cfg.Runner.AllowedPrivilegedImages, cfg.Runner.AllowedPrivilegedServices) {
+		if pattern == "" || !doublestar.ValidatePattern(pattern) {
+			return fmt.Errorf("invalid privileged image pattern")
 		}
 	}
 	if cfg.Runner.MaxTransferBytes < 1 || cfg.Runner.MaxCacheBytes < cfg.Runner.MaxTransferBytes {
